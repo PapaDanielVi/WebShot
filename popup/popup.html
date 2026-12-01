@@ -13,12 +13,26 @@
         <img src="../icons/icon32.png" alt="WebShot Logo" class="logo-icon">
         <span class="app-name">WebShot</span>
       </div>
-      <span class="version-pill">v1.1</span>
+      <span class="version-pill">v1.2</span>
     </header>
 
     <!-- Main View with Capture Modes -->
     <div id="main-view">
       <div class="actions">
+        <!-- Selected Text / CodeSnap (shown dynamically when text is highlighted) -->
+        <button id="btn-snap-selection" class="action-card selection-accent hidden">
+          <div class="card-icon">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="16 18 22 12 16 6"/>
+              <polyline points="8 6 2 12 8 18"/>
+            </svg>
+          </div>
+          <div class="card-text">
+            <span id="snap-selection-title" class="card-title">Snap Selected Text</span>
+            <span id="snap-selection-subtitle" class="card-subtitle">Create a styled CodeSnap card</span>
+          </div>
+        </button>
+
         <!-- Full Page -->
         <button id="btn-full-page" class="action-card primary">
           <div class="card-icon">
@@ -84,6 +98,10 @@
 
       <!-- Preferences -->
       <div class="options-container">
+        <label class="toggle-option">
+          <input type="checkbox" id="chk-selection-snap" checked>
+          <span class="option-label">Show Snap button on text selection</span>
+        </label>
         <label class="toggle-option">
           <input type="checkbox" id="chk-auto-download">
           <span class="option-label">Auto-download screenshot file</span>

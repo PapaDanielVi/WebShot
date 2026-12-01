@@ -7,7 +7,7 @@ DIST_DIR    := dist
 ZIP_NAME    := $(NAME)-v$(VERSION).zip
 ZIP_PATH    := $(DIST_DIR)/$(ZIP_NAME)
 
-JS_FILES    := background.js content/content.js popup/popup.js viewer/viewer.js
+JS_FILES    := background.js content/content.js popup/popup.js viewer/viewer.js snap/snap.js
 ICON_SCRIPT := scripts/generate_icons.py
 
 all: icons lint build
@@ -28,7 +28,7 @@ lint:
 	@echo "Validating manifest.json..."
 	@python3 -m json.tool manifest.json > /dev/null
 	@echo "Checking JavaScript syntax..."
-	@node -c $(JS_FILES)
+	@for f in $(JS_FILES); do node -c "$$f" || exit 1; done
 	@echo "All lint and syntax checks passed."
 
 build: icons lint
@@ -41,6 +41,7 @@ build: icons lint
 		content/ \
 		popup/ \
 		viewer/ \
+		snap/ \
 		icons/ \
 		-x "*.DS_Store" "*__pycache__*"
 	@echo "Build complete: $(ZIP_PATH)"

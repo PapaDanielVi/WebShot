@@ -117,6 +117,24 @@ body {
   border-color: rgba(96, 165, 250, 0.6);
 }
 
+.action-card.selection-accent {
+  background: linear-gradient(135deg, #312e81 0%, #1e3a8a 100%);
+  border-color: rgba(167, 139, 250, 0.55);
+}
+
+.action-card.selection-accent:hover {
+  background: linear-gradient(135deg, #3730a3 0%, #1d4ed8 100%);
+  border-color: rgba(196, 181, 253, 0.8);
+}
+
+.action-card.selection-accent .card-icon {
+  color: #c4b5fd;
+}
+
+.action-card.selection-accent .card-subtitle {
+  color: #ddd6fe;
+}
+
 .card-icon {
   display: flex;
   align-items: center;
@@ -151,8 +169,11 @@ body {
 }
 
 .options-container {
-  padding-top: 4px;
+  padding-top: 8px;
   border-top: 1px solid var(--border-color);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
 }
 
 .toggle-option {

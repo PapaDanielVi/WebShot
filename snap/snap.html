@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CodeSnap Studio - WebShot</title>
+  <link rel="icon" type="image/png" href="../icons/icon32.png">
+  <link rel="stylesheet" href="snap.css">
+</head>
+<body>
+  <div class="studio-layout">
+    <!-- Top Bar -->
+    <header class="toolbar">
+      <div class="toolbar-left">
+        <div class="brand">
+          <img src="../icons/icon32.png" alt="Logo" class="brand-icon">
+          <span class="brand-title">WebShot</span>
+          <span class="brand-badge">CodeSnap</span>
+        </div>
+        <div class="meta-divider"></div>
+        <div class="file-meta">
+          <span id="meta-source" class="meta-source">Selected Snippet</span>
+          <span id="meta-dimensions" class="meta-tag">0 × 0 px</span>
+        </div>
+      </div>
+
+      <div class="toolbar-right">
+        <button id="btn-copy" class="action-btn secondary" title="Copy image to clipboard (Cmd+C / Ctrl+C)">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+          </svg>
+          <span id="copy-btn-text">Copy</span>
+        </button>
+
+        <button id="btn-download-jpg" class="action-btn secondary" title="Download as JPEG">
+          <span>JPEG</span>
+        </button>
+
+        <button id="btn-download-png" class="action-btn primary" title="Download as PNG (Cmd+S / Ctrl+S)">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="7 10 12 15 17 10"/>
+            <line x1="12" y1="15" x2="12" y2="3"/>
+          </svg>
+          <span>Download PNG</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Workspace -->
+    <div class="workspace-body">
+      <!-- Controls Sidebar -->
+      <aside class="sidebar">
+        <!-- Mode -->
+        <div class="control-group">
+          <label class="control-label">Format Mode</label>
+          <div class="segmented" id="mode-segmented">
+            <button type="button" class="seg-btn active" data-mode="code">Code</button>
+            <button type="button" class="seg-btn" data-mode="text">Text / Quote</button>
+          </div>
+        </div>
+
+        <!-- Language (Code mode only) -->
+        <div class="control-group" id="language-group">
+          <label class="control-label" for="select-language">Syntax Highlight</label>
+          <select id="select-language" class="select-input">
+            <option value="auto">Auto Detect</option>
+            <option value="javascript">JavaScript</option>
+            <option value="typescript">TypeScript</option>
+            <option value="go">Go</option>
+            <option value="python">Python</option>
+            <option value="rust">Rust</option>
+            <option value="html">HTML / XML</option>
+            <option value="css">CSS</option>
+            <option value="json">JSON</option>
+            <option value="bash">Bash / Shell</option>
+            <option value="sql">SQL</option>
+            <option value="java">Java / Kotlin</option>
+            <option value="c">C / C++ / C#</option>
+            <option value="yaml">YAML</option>
+            <option value="plain">Plain Text</option>
+          </select>
+        </div>
+
+        <!-- Background Swatches -->
+        <div class="control-group">
+          <label class="control-label">Background</label>
+          <div class="swatch-grid" id="bg-swatches"></div>
+        </div>
+
+        <!-- Card Theme -->
+        <div class="control-group">
+          <label class="control-label" for="select-theme">Card Theme</label>
+          <select id="select-theme" class="select-input">
+            <option value="onedark">One Dark</option>
+            <option value="dracula">Dracula</option>
+            <option value="nord">Nord</option>
+            <option value="light">GitHub Light</option>
+          </select>
+        </div>
+
+        <!-- Window Title -->
+        <div class="control-group">
+          <label class="control-label" for="input-title">Window Title</label>
+          <input type="text" id="input-title" class="text-input" placeholder="Optional title (e.g. main.go)">
+        </div>
+
+        <!-- Padding & Scale -->
+        <div class="control-row">
+          <div class="control-group">
+            <label class="control-label">Padding</label>
+            <div class="segmented compact" id="padding-segmented">
+              <button type="button" class="seg-btn" data-padding="28">S</button>
+              <button type="button" class="seg-btn active" data-padding="52">M</button>
+              <button type="button" class="seg-btn" data-padding="76">L</button>
+            </div>
+          </div>
+
+          <div class="control-group">
+            <label class="control-label">Scale</label>
+            <div class="segmented compact" id="scale-segmented">
+              <button type="button" class="seg-btn" data-scale="1">1x</button>
+              <button type="button" class="seg-btn active" data-scale="2">2x</button>
+              <button type="button" class="seg-btn" data-scale="3">3x</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Font Size -->
+        <div class="control-group">
+          <div class="label-row">
+            <label class="control-label" for="range-font-size">Font Size</label>
+            <span id="font-size-value" class="value-pill">15px</span>
+          </div>
+          <input type="range" id="range-font-size" class="range-input" min="12" max="22" step="1" value="15">
+        </div>
+
+        <!-- Card Width -->
+        <div class="control-group">
+          <div class="label-row">
+            <label class="control-label" for="range-width">Card Width</label>
+            <span id="width-value" class="value-pill">Auto</span>
+          </div>
+          <input type="range" id="range-width" class="range-input" min="420" max="1040" step="20" value="420">
+        </div>
+
+        <!-- Toggles -->
+        <div class="control-group toggles-group">
+          <label class="toggle-item">
+            <input type="checkbox" id="chk-window-controls" checked>
+            <span>Window controls</span>
+          </label>
+          <label class="toggle-item" id="line-numbers-row">
+            <input type="checkbox" id="chk-line-numbers" checked>
+            <span>Line numbers</span>
+          </label>
+          <label class="toggle-item">
+            <input type="checkbox" id="chk-source-footer" checked>
+            <span>Source attribution</span>
+          </label>
+          <label class="toggle-item">
+            <input type="checkbox" id="chk-shadow" checked>
+            <span>Drop shadow</span>
+          </label>
+        </div>
+
+        <!-- Editable Text Content -->
+        <div class="control-group editor-group">
+          <label class="control-label" for="input-content">Content</label>
+          <textarea id="input-content" class="content-textarea" rows="7" spellcheck="false" placeholder="Paste or edit text or code here..."></textarea>
+        </div>
+      </aside>
+
+      <!-- Preview Canvas Area -->
+      <main class="canvas-viewport" id="viewport">
+        <div class="canvas-stage" id="canvas-stage">
+          <canvas id="snap-canvas"></canvas>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <script src="snap.js"></script>
+</body>
+</html>

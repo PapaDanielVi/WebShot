@@ -1,14 +1,15 @@
 {
   "manifest_version": 3,
   "name": "WebShot - Full Page & Area Screenshot",
-  "version": "1.1.0",
-  "description": "Capture full page scrolling screenshots, selected rectangular areas, or the visible screen.",
+  "version": "1.2.0",
+  "description": "Capture full page scrolling screenshots, selected areas, HTML components, or CodeSnap cards from selected text and code.",
   "permissions": [
     "activeTab",
     "scripting",
     "downloads",
     "storage",
-    "unlimitedStorage"
+    "unlimitedStorage",
+    "contextMenus"
   ],
   "host_permissions": [
     "<all_urls>"

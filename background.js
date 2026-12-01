@@ -1,7 +1,60 @@
 // Background Service Worker for WebShot
 
 const inMemoryScreenshots = new Map();
+const inMemoryTextSnaps = new Map();
 const activeCaptures = new Map();
+const CONTEXT_MENU_SNAP_ID = 'webshot-snap-selection';
+
+function setupContextMenus() {
+  try {
+    chrome.contextMenus.removeAll(() => {
+      chrome.contextMenus.create({
+        id: CONTEXT_MENU_SNAP_ID,
+        title: 'WebShot: Create CodeSnap Screenshot',
+        contexts: ['selection']
+      });
+    });
+  } catch (_) {
+    // Ignore if contextMenus unavailable
+  }
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  setupContextMenus();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  setupContextMenus();
+});
+
+chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (info.menuItemId !== CONTEXT_MENU_SNAP_ID) return;
+
+  let payload = null;
+  if (tab && typeof tab.id === 'number') {
+    try {
+      await ensureContentScriptInjected(tab.id);
+      payload = await chrome.tabs.sendMessage(tab.id, { action: 'get_selection_details' });
+    } catch (_) {
+      // Fallback to context menu selectionText below
+    }
+  }
+
+  if (!payload && info.selectionText && info.selectionText.trim()) {
+    payload = {
+      text: info.selectionText.trim(),
+      isCode: false,
+      language: 'auto',
+      sourceTitle: tab?.title || '',
+      sourceUrl: tab?.url || info.pageUrl || '',
+      sourceHost: getSanitizedDomain(tab?.url || info.pageUrl || '')
+    };
+  }
+
+  if (payload) {
+    await handleOpenTextSnap(tab, payload);
+  }
+});
 
 // Rate limiting for chrome.tabs.captureVisibleTab.
 // Chromium caps captureVisibleTab at chrome.tabs.MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND = 2.
@@ -91,6 +144,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       handleGetScreenshotData(message.id).then(sendResponse);
       return true;
 
+    case 'open_text_snap':
+      handleOpenTextSnap(sender.tab, message.payload).then(sendResponse);
+      return true;
+
+    case 'get_active_selection':
+      handleGetActiveSelection().then(sendResponse);
+      return true;
+
+    case 'get_text_snap_data':
+      handleGetTextSnapData(message.id).then(sendResponse);
+      return true;
+
     default:
       return false;
   }
@@ -176,6 +241,13 @@ async function handleGetActiveCaptureStatus() {
 async function handleCaptureVisible() {
   try {
     const tab = await getActiveTab();
+    try {
+      const res = await chrome.tabs.sendMessage(tab.id, { action: 'hide_selection_snap_pill' });
+      if (res?.hidden) {
+        await new Promise((r) => setTimeout(r, 60));
+      }
+    } catch (_) {}
+
     const dataUrl = await captureVisibleTabThrottled(tab.windowId, { format: 'png' });
     const filename = `screenshot-${getSanitizedDomain(tab.url)}-${Date.now()}.png`;
 
@@ -737,6 +809,82 @@ async function handleGetScreenshotData(id) {
   if (!id && data.latestScreenshotId) {
     const latest = await chrome.storage.local.get(data.latestScreenshotId);
     return latest[data.latestScreenshotId] || null;
+  }
+  return null;
+}
+
+// -----------------------------------------------------------------------------
+// Text / CodeSnap Handlers
+// -----------------------------------------------------------------------------
+
+async function handleGetActiveSelection() {
+  try {
+    const tab = await getActiveTab();
+    await ensureContentScriptInjected(tab.id);
+    const details = await chrome.tabs.sendMessage(tab.id, { action: 'get_selection_details' });
+    if (!details || !details.text) {
+      return { hasSelection: false };
+    }
+    return { hasSelection: true, details };
+  } catch (_) {
+    return { hasSelection: false };
+  }
+}
+
+async function handleOpenTextSnap(tab, payload) {
+  try {
+    if (!payload || !payload.text || !payload.text.trim()) {
+      return { success: false, error: 'No selected text found.' };
+    }
+
+    const activeTab = tab || (await getActiveTab().catch(() => null));
+    const id = `codesnap_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+    const sourceUrl = payload.sourceUrl || activeTab?.url || '';
+    const sourceHost = payload.sourceHost || (sourceUrl ? getSanitizedDomain(sourceUrl) : '');
+
+    const snapItem = {
+      id,
+      text: payload.text,
+      isCode: Boolean(payload.isCode),
+      language: payload.language || 'auto',
+      sourceTitle: payload.sourceTitle || activeTab?.title || '',
+      sourceUrl,
+      sourceHost,
+      createdAt: Date.now()
+    };
+
+    inMemoryTextSnaps.set(id, snapItem);
+    if (inMemoryTextSnaps.size > 10) {
+      const oldestKey = inMemoryTextSnaps.keys().next().value;
+      inMemoryTextSnaps.delete(oldestKey);
+    }
+
+    await chrome.storage.local.set({
+      [id]: snapItem,
+      latestTextSnapId: id
+    });
+
+    const snapUrl = chrome.runtime.getURL(`snap/snap.html?id=${id}`);
+    await chrome.tabs.create({ url: snapUrl });
+
+    return { success: true, id };
+  } catch (err) {
+    return { success: false, error: err.message };
+  }
+}
+
+async function handleGetTextSnapData(id) {
+  if (id && inMemoryTextSnaps.has(id)) {
+    return inMemoryTextSnaps.get(id);
+  }
+  const lookup = id ? [id] : ['latestTextSnapId'];
+  const data = await chrome.storage.local.get(lookup);
+  if (id && data[id]) {
+    return data[id];
+  }
+  if (!id && data.latestTextSnapId) {
+    const latest = await chrome.storage.local.get(data.latestTextSnapId);
+    return latest[data.latestTextSnapId] || null;
   }
   return null;
 }

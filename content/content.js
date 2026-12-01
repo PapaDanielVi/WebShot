@@ -9,6 +9,28 @@
   let hiddenStickyElements = [];
   let isSelectionActive = false;
   let activeSelectedElement = null;
+  let showSelectionSnapEnabled = true;
+  let selectionSnapHost = null;
+  let selectionCheckTimer = null;
+
+  // Load quick-snap button preference and keep it synced
+  try {
+    chrome.storage.local.get(['showSelectionSnap'], (res) => {
+      if (typeof res?.showSelectionSnap === 'boolean') {
+        showSelectionSnapEnabled = res.showSelectionSnap;
+      }
+    });
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName === 'local' && changes.showSelectionSnap) {
+        showSelectionSnapEnabled = Boolean(changes.showSelectionSnap.newValue);
+        if (!showSelectionSnapEnabled) {
+          removeSelectionSnapPill();
+        }
+      }
+    });
+  } catch (_) {
+    // Ignore storage errors on restricted contexts
+  }
 
   // Listen for messages from background or popup
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -17,12 +39,25 @@
         sendResponse({ pong: true });
         return false;
 
+      case 'get_selection_details':
+        sendResponse(getSelectionDetails(true));
+        return false;
+
+      case 'hide_selection_snap_pill': {
+        const wasVisible = Boolean(selectionSnapHost);
+        removeSelectionSnapPill();
+        sendResponse({ hidden: wasVisible });
+        return false;
+      }
+
       case 'start_area_selection':
+        removeSelectionSnapPill();
         startAreaSelection();
         sendResponse({ started: true });
         return false;
 
       case 'start_element_selection':
+        removeSelectionSnapPill();
         startElementSelection();
         sendResponse({ started: true });
         return false;
@@ -682,6 +717,7 @@
   }
 
   async function handlePrepareElementCapture() {
+    removeSelectionSnapPill();
     if (!activeSelectedElement || !activeSelectedElement.isConnected) {
       return null;
     }
@@ -759,6 +795,7 @@
   // ---------------------------------------------------------------------------
 
   async function handlePrepareFullPage() {
+    removeSelectionSnapPill();
     originalScrollX = window.scrollX;
     originalScrollY = window.scrollY;
     hiddenStickyElements = [];
@@ -877,4 +914,463 @@
 
     window.scrollTo(originalScrollX, originalScrollY);
   }
+
+  // ---------------------------------------------------------------------------
+  // Selected Text / Code Detection & Quick-Snap Floating Pill
+  // ---------------------------------------------------------------------------
+
+  const LANGUAGE_ALIASES = {
+    js: 'javascript',
+    jsx: 'javascript',
+    mjs: 'javascript',
+    cjs: 'javascript',
+    javascript: 'javascript',
+    ts: 'typescript',
+    tsx: 'typescript',
+    typescript: 'typescript',
+    py: 'python',
+    python: 'python',
+    go: 'go',
+    golang: 'go',
+    rs: 'rust',
+    rust: 'rust',
+    java: 'java',
+    kt: 'java',
+    kotlin: 'java',
+    c: 'c',
+    h: 'c',
+    cpp: 'c',
+    cxx: 'c',
+    cc: 'c',
+    csharp: 'c',
+    cs: 'c',
+    html: 'html',
+    xml: 'html',
+    svg: 'html',
+    css: 'css',
+    scss: 'css',
+    sass: 'css',
+    less: 'css',
+    json: 'json',
+    jsonc: 'json',
+    sh: 'bash',
+    bash: 'bash',
+    zsh: 'bash',
+    shell: 'bash',
+    sql: 'sql',
+    postgres: 'sql',
+    mysql: 'sql',
+    yaml: 'yaml',
+    yml: 'yaml'
+  };
+
+  function dedentText(raw) {
+    const normalized = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    const lines = normalized.split('\n');
+
+    while (lines.length > 0 && lines[0].trim() === '') {
+      lines.shift();
+    }
+    while (lines.length > 0 && lines[lines.length - 1].trim() === '') {
+      lines.pop();
+    }
+
+    let minIndent = Infinity;
+    for (const line of lines) {
+      if (line.trim() === '') continue;
+      const match = line.match(/^[\t ]*/);
+      const indent = match ? match[0].length : 0;
+      if (indent < minIndent) {
+        minIndent = indent;
+      }
+    }
+
+    if (!Number.isFinite(minIndent) || minIndent === 0) {
+      return lines.join('\n');
+    }
+
+    return lines
+      .map((line) => (line.trim() === '' ? '' : line.slice(minIndent)))
+      .join('\n');
+  }
+
+  function extractLanguageFromNode(node) {
+    let cur = node && node.nodeType === Node.TEXT_NODE ? node.parentElement : node;
+    let isCodeContainer = false;
+    let detectedLang = null;
+    let depth = 0;
+
+    while (cur && cur !== document.body && depth < 12) {
+      const tag = cur.tagName ? cur.tagName.toUpperCase() : '';
+      if (tag === 'CODE' || tag === 'PRE' || tag === 'SAMP' || tag === 'KBD') {
+        isCodeContainer = true;
+      }
+
+      if (cur.classList && cur.classList.length > 0) {
+        for (const cls of cur.classList) {
+          const lower = cls.toLowerCase();
+          if (
+            lower === 'hljs' ||
+            lower === 'highlight' ||
+            lower.includes('codemirror') ||
+            lower.includes('monaco-editor') ||
+            lower.includes('prism') ||
+            lower.includes('code-block') ||
+            lower.includes('blob-code')
+          ) {
+            isCodeContainer = true;
+          }
+
+          const langMatch = lower.match(/^(?:language|lang|highlight-source|source)-([a-z0-9#+-]+)$/);
+          if (langMatch && LANGUAGE_ALIASES[langMatch[1]]) {
+            isCodeContainer = true;
+            detectedLang = LANGUAGE_ALIASES[langMatch[1]];
+          }
+        }
+      }
+
+      const dataLang = cur.getAttribute && (cur.getAttribute('data-language') || cur.getAttribute('data-lang'));
+      if (dataLang && LANGUAGE_ALIASES[dataLang.toLowerCase()]) {
+        isCodeContainer = true;
+        detectedLang = LANGUAGE_ALIASES[dataLang.toLowerCase()];
+      }
+
+      if (!isCodeContainer && depth < 4) {
+        try {
+          const font = window.getComputedStyle(cur).fontFamily.toLowerCase();
+          if (
+            font.includes('monospace') ||
+            font.includes('consolas') ||
+            font.includes('menlo') ||
+            font.includes('courier') ||
+            font.includes('fira code') ||
+            font.includes('jetbrains') ||
+            font.includes('sf mono')
+          ) {
+            isCodeContainer = true;
+          }
+        } catch (_) {}
+      }
+
+      if (detectedLang) break;
+      cur = cur.parentElement;
+      depth++;
+    }
+
+    return { isCodeContainer, detectedLang };
+  }
+
+  function detectCodeFromText(text) {
+    const trimmed = text.trim();
+    if (!trimmed) return { isCode: false, language: 'auto' };
+
+    // JSON object/array check
+    if (
+      (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+      (trimmed.startsWith('[') && trimmed.endsWith(']'))
+    ) {
+      try {
+        JSON.parse(trimmed);
+        return { isCode: true, language: 'json' };
+      } catch (_) {}
+    }
+
+    // Specific language signatures
+    if (/^\s*package\s+\w+|\bfunc\s+(\([^)]+\)\s*)?\w+\s*\(|:=/.test(text)) {
+      return { isCode: true, language: 'go' };
+    }
+    if (/^\s*(def|class)\s+\w+.*:\s*$/m.test(text) || /^\s*from\s+[\w.]+\s+import\s+/m.test(text)) {
+      return { isCode: true, language: 'python' };
+    }
+    if (/\bfn\s+\w+\s*(<[^>]+>)?\s*\(|\blet\s+mut\s+|\bimpl\s+\w+/.test(text)) {
+      return { isCode: true, language: 'rust' };
+    }
+    if (/^\s*(SELECT|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|CREATE\s+TABLE)\b/im.test(text)) {
+      return { isCode: true, language: 'sql' };
+    }
+    if (/^\s*#!\//.test(text) || /^\s*\$\s+[a-z0-9._-]+/m.test(text)) {
+      return { isCode: true, language: 'bash' };
+    }
+    if (/<\/?[a-zA-Z][\w-]*(\s+[^>]*)?>/.test(text) && /<\/[a-zA-Z][\w-]*>/.test(text)) {
+      return { isCode: true, language: 'html' };
+    }
+    if (/\b(const|let|var|function|async|await|export|import)\b/.test(text) && /[{};=>()]/.test(text)) {
+      const isTs = /:\s*(string|number|boolean|any|void|unknown|Promise<|Record<)|\binterface\s+\w+/.test(text);
+      return { isCode: true, language: isTs ? 'typescript' : 'javascript' };
+    }
+
+    // General code heuristics
+    let signals = 0;
+    if (/[{};]\s*$/m.test(text)) signals++;
+    if (/\b(return|if|else|for|while|switch|try|catch|class|struct|enum)\s*[({]/.test(text)) signals++;
+    if (/=>|===|!==|&&|\|\||->|::/.test(text)) signals++;
+    if (/^\s*(\/\/|\/\*|\*\/)/m.test(text)) signals++;
+    if (/\b\w+\([^)]*\)\s*[{;]/.test(text)) signals++;
+
+    if (signals >= 2) {
+      return { isCode: true, language: 'auto' };
+    }
+
+    return { isCode: false, language: 'auto' };
+  }
+
+  function isEditableElement(el) {
+    if (!el) return false;
+    const tag = el.tagName ? el.tagName.toUpperCase() : '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return true;
+    if (el.isContentEditable) return true;
+    return false;
+  }
+
+  function getSelectionDetails(includeEditable = false) {
+    const sel = window.getSelection();
+    let rawText = sel ? sel.toString() : '';
+    let anchorNode = sel ? sel.anchorNode : null;
+
+    if ((!rawText || !rawText.trim()) && includeEditable) {
+      const active = document.activeElement;
+      if (
+        active &&
+        (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT') &&
+        typeof active.selectionStart === 'number' &&
+        active.selectionStart !== active.selectionEnd
+      ) {
+        rawText = active.value.slice(active.selectionStart, active.selectionEnd);
+        anchorNode = active;
+      }
+    }
+
+    const cleaned = dedentText(rawText || '');
+    if (!cleaned || cleaned.length < 2) {
+      return null;
+    }
+
+    const domHint = extractLanguageFromNode(anchorNode);
+    const textHint = detectCodeFromText(cleaned);
+
+    const isCode = domHint.isCodeContainer || textHint.isCode;
+    const language = domHint.detectedLang || (textHint.isCode ? textHint.language : 'auto');
+
+    return {
+      text: cleaned,
+      isCode,
+      language,
+      sourceTitle: document.title || '',
+      sourceUrl: window.location.href || '',
+      sourceHost: window.location.hostname || ''
+    };
+  }
+
+  function removeSelectionSnapPill() {
+    if (selectionCheckTimer) {
+      clearTimeout(selectionCheckTimer);
+      selectionCheckTimer = null;
+    }
+    if (selectionSnapHost && selectionSnapHost.parentNode) {
+      selectionSnapHost.parentNode.removeChild(selectionSnapHost);
+    }
+    selectionSnapHost = null;
+  }
+
+  function showSelectionSnapPill(range, details) {
+    removeSelectionSnapPill();
+
+    const rects = range.getClientRects();
+    const targetRect = rects.length > 0 ? rects[rects.length - 1] : range.getBoundingClientRect();
+    if (!targetRect || (targetRect.width === 0 && targetRect.height === 0)) {
+      return;
+    }
+
+    const host = document.createElement('div');
+    host.id = '__webshot_text_snap_host';
+    const shadow = host.attachShadow({ mode: 'open' });
+
+    const style = document.createElement('style');
+    style.textContent = `
+      :host {
+        all: initial;
+      }
+      .snap-pill {
+        position: fixed;
+        z-index: 2147483647;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 11px;
+        background: rgba(15, 23, 42, 0.96);
+        color: #f8fafc;
+        border: 1px solid rgba(96, 165, 250, 0.55);
+        border-radius: 9999px;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+        font-size: 12px;
+        font-weight: 600;
+        line-height: 1;
+        cursor: pointer;
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+        user-select: none;
+        transition: transform 0.12s ease, background-color 0.12s ease, border-color 0.12s ease;
+        animation: webshotFadeIn 0.12s ease-out;
+      }
+      .snap-pill:hover {
+        background: #1d4ed8;
+        border-color: #93c5fd;
+        transform: translateY(-1px);
+      }
+      .snap-pill svg {
+        width: 14px;
+        height: 14px;
+        color: #60a5fa;
+        flex-shrink: 0;
+      }
+      .snap-pill:hover svg {
+        color: #ffffff;
+      }
+      @keyframes webshotFadeIn {
+        from { opacity: 0; transform: translateY(3px); }
+        to { opacity: 1; transform: translateY(0); }
+      }
+    `;
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'snap-pill';
+    btn.title = 'Create styled screenshot card with WebShot';
+
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+
+    const path1 = document.createElementNS(svgNS, 'path');
+    path1.setAttribute('d', 'M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z');
+    const circle = document.createElementNS(svgNS, 'circle');
+    circle.setAttribute('cx', '12');
+    circle.setAttribute('cy', '13');
+    circle.setAttribute('r', '3');
+    svg.appendChild(path1);
+    svg.appendChild(circle);
+
+    const label = document.createElement('span');
+    label.textContent = details.isCode ? 'Snap Code' : 'Snap Text';
+
+    btn.appendChild(svg);
+    btn.appendChild(label);
+
+    btn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const freshDetails = getSelectionDetails(false) || details;
+      removeSelectionSnapPill();
+      chrome.runtime.sendMessage({
+        action: 'open_text_snap',
+        payload: freshDetails
+      });
+    });
+
+    shadow.appendChild(style);
+    shadow.appendChild(btn);
+    document.documentElement.appendChild(host);
+    selectionSnapHost = host;
+
+    // Position near the end of the selection, clamped within viewport
+    const pillRect = btn.getBoundingClientRect();
+    const pillW = pillRect.width || 110;
+    const pillH = pillRect.height || 28;
+
+    let left = targetRect.right - pillW / 2;
+    left = Math.max(10, Math.min(left, window.innerWidth - pillW - 10));
+
+    let top = targetRect.bottom + 8;
+    if (top + pillH + 10 > window.innerHeight) {
+      top = Math.max(10, targetRect.top - pillH - 8);
+    }
+
+    btn.style.left = `${Math.round(left)}px`;
+    btn.style.top = `${Math.round(top)}px`;
+  }
+
+  function scheduleSelectionSnapCheck(targetEl) {
+    if (!showSelectionSnapEnabled || isSelectionActive) return;
+    if (selectionSnapHost && targetEl && (targetEl === selectionSnapHost || selectionSnapHost.contains(targetEl))) {
+      return;
+    }
+
+    if (selectionCheckTimer) {
+      clearTimeout(selectionCheckTimer);
+    }
+
+    selectionCheckTimer = setTimeout(() => {
+      selectionCheckTimer = null;
+      if (!showSelectionSnapEnabled || isSelectionActive) {
+        removeSelectionSnapPill();
+        return;
+      }
+
+      if (isEditableElement(document.activeElement)) {
+        removeSelectionSnapPill();
+        return;
+      }
+
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+        removeSelectionSnapPill();
+        return;
+      }
+
+      const details = getSelectionDetails(false);
+      if (!details) {
+        removeSelectionSnapPill();
+        return;
+      }
+
+      showSelectionSnapPill(sel.getRangeAt(0), details);
+    }, 140);
+  }
+
+  document.addEventListener('mouseup', (e) => {
+    if (e.button !== 0) return;
+    scheduleSelectionSnapCheck(e.target);
+  });
+
+  document.addEventListener('keyup', (e) => {
+    if (e.key === 'Escape') {
+      removeSelectionSnapPill();
+      return;
+    }
+    if (e.shiftKey || e.key === 'a' || e.key === 'A') {
+      scheduleSelectionSnapCheck(e.target);
+    }
+  });
+
+  document.addEventListener('mousedown', (e) => {
+    if (!selectionSnapHost) return;
+    if (e.target === selectionSnapHost || selectionSnapHost.contains(e.target)) {
+      return;
+    }
+    removeSelectionSnapPill();
+  });
+
+  document.addEventListener('selectionchange', () => {
+    if (!selectionSnapHost) return;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.toString().trim()) {
+      removeSelectionSnapPill();
+    }
+  });
+
+  window.addEventListener('scroll', () => {
+    if (selectionSnapHost) {
+      removeSelectionSnapPill();
+    }
+  }, true);
+
+  window.addEventListener('resize', () => {
+    if (selectionSnapHost) {
+      removeSelectionSnapPill();
+    }
+  });
 })();

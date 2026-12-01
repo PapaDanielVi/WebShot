@@ -28,6 +28,7 @@ Author: Daniel ([github.com/PapaDanielVi](https://github.com/PapaDanielVi))
 - Full-page capture: Measures document dimensions, steps through scroll increments, temporarily disables smooth scrolling, suppresses sticky headers and scrollbars, and stitches the slices into one continuous high-resolution image using an `OffscreenCanvas`.
 - Selected area capture: Injects a crop overlay inside a Shadow DOM so the target website styles cannot interfere. Displays real-time pixel dimensions while dragging.
 - Selected element capture: Inspect-element style hover highlighter inside an isolated Shadow DOM. Displays tag, ID, classes, and dimensions while hovering, supports Up/Down arrow parent/child DOM navigation, and automatically scrolls and stitches elements taller than the viewport.
+- Selected text and code cards (CodeSnap): Highlight any code block or text passage on a webpage to generate a styled, shareable screenshot card. Accessible via the floating quick-snap button (toggleable in popup preferences), the right-click context menu, or the popup action card when text is selected. Includes automatic code/language detection, built-in syntax highlighting, macOS window chrome, gradient or transparent backgrounds, themes, line numbers, editable content, and 1x/2x/3x PNG/JPEG export or clipboard copy.
 - Visible viewport capture: Instant capture of the visible screen area without scrolling.
 - Zero DOM pollution during capture: Progress is reported inside the extension popup and on the Chrome toolbar badge. No floating cards or overlays are injected onto the webpage during full-page capture, preventing the extension from capturing itself.
 - High-DPI and Retina display support: Uses `window.devicePixelRatio` across cropping and stitching coordinates to preserve native pixel resolution.
@@ -92,6 +93,7 @@ To install WebShot manually in developer mode:
    - Select Area: Darkens the screen. Click and drag over the area you want to capture, then release.
    - Select Element: Hover over any HTML component to inspect it (use Up/Down arrows to move between parent and child nodes), then click or press Enter to capture it.
    - Visible Screen: Captures what is visible in your browser window right now.
+   - Snap Selected Text / Code: Highlight any paragraph or code snippet on a page, then click the floating `Snap Code` / `Snap Text` pill, right-click and choose `WebShot: Create CodeSnap Screenshot`, or open the popup and click the highlighted selection card. Customize the theme, background, padding, and scale in CodeSnap Studio, then copy or download the card.
 4. The capture opens in the preview tab where you can inspect, zoom, copy, or download it.
 
 ## Keyboard Shortcuts
@@ -136,6 +138,10 @@ website_screen_shot/
 │   ├── viewer.html            # Screenshot preview workspace
 │   ├── viewer.css             # Viewer layout, toolbar, and dark canvas styles
 │   └── viewer.js              # Zooming, clipboard API copying, PNG/JPEG export
+├── snap/
+│   ├── snap.html              # CodeSnap studio interface for selected text/code
+│   ├── snap.css               # CodeSnap studio workspace and sidebar styles
+│   └── snap.js                # Syntax highlighter, Canvas 2D card renderer, and export
 ├── icons/
 │   ├── icon.svg               # Vector master icon
 │   ├── icon16.png             # Toolbar icon (16x16)
@@ -165,7 +171,7 @@ make lint
 # Run icon generation and validation checks for local testing
 make dev
 
-# Build a clean distribution zip archive in dist/website_screen_shot-v1.1.0.zip
+# Build a clean distribution zip archive in dist/website_screen_shot-v1.2.0.zip
 make build
 
 # Remove build artifacts and temporary files
@@ -182,7 +188,7 @@ To publish the extension on the Chrome Web Store:
    ```bash
    make build
    ```
-   The archive will be created at `dist/website_screen_shot-v1.1.0.zip`.
+   The archive will be created at `dist/website_screen_shot-v1.2.0.zip`.
 
 2. Log in to the [Chrome Web Store Developer Console](https://chrome.google.com/webstore/devconsole).
 
@@ -202,6 +208,7 @@ To publish the extension on the Chrome Web Store:
      - `scripting`: Injects content scripts to coordinate scrolling and crop selections.
      - `downloads`: Saves screenshot files to disk when triggered by the user.
      - `storage` / `unlimitedStorage`: Caches captured image data for the preview tab and saves user preferences.
+     - `contextMenus`: Adds a right-click menu action when text is selected to open CodeSnap Studio.
      - `<all_urls>`: Allows capture functionality across web pages when triggered.
    - Declare that you do not collect, sell, or transfer user data.
 

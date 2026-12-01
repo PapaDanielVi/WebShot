@@ -2,10 +2,14 @@ document.addEventListener('DOMContentLoaded', async () => {
   const mainView = document.getElementById('main-view');
   const progressView = document.getElementById('progress-view');
 
+  const btnSnapSelection = document.getElementById('btn-snap-selection');
+  const snapSelectionTitle = document.getElementById('snap-selection-title');
+  const snapSelectionSubtitle = document.getElementById('snap-selection-subtitle');
   const btnFullPage = document.getElementById('btn-full-page');
   const btnSelectArea = document.getElementById('btn-select-area');
   const btnSelectElement = document.getElementById('btn-select-element');
   const btnVisibleArea = document.getElementById('btn-visible-area');
+  const chkSelectionSnap = document.getElementById('chk-selection-snap');
   const chkAutoDownload = document.getElementById('chk-auto-download');
   const statusBox = document.getElementById('status-box');
 
@@ -16,12 +20,19 @@ document.addEventListener('DOMContentLoaded', async () => {
   const progressPercent = document.getElementById('progress-percent');
   const btnCancelCapture = document.getElementById('btn-cancel-capture');
 
+  let activeSelectionDetails = null;
+
   // Load preferences
-  const settings = await chrome.storage.local.get(['autoDownload']);
+  const settings = await chrome.storage.local.get(['autoDownload', 'showSelectionSnap']);
   chkAutoDownload.checked = Boolean(settings.autoDownload);
+  chkSelectionSnap.checked = settings.showSelectionSnap !== false;
 
   chkAutoDownload.addEventListener('change', async () => {
     await chrome.storage.local.set({ autoDownload: chkAutoDownload.checked });
+  });
+
+  chkSelectionSnap.addEventListener('change', async () => {
+    await chrome.storage.local.set({ showSelectionSnap: chkSelectionSnap.checked });
   });
 
   function showError(msg) {
@@ -74,6 +85,44 @@ document.addEventListener('DOMContentLoaded', async () => {
   } catch (_) {
     // Ignore if background not ready
   }
+
+  // Check if user currently has text selected on the active tab
+  try {
+    const selRes = await chrome.runtime.sendMessage({ action: 'get_active_selection' });
+    if (selRes && selRes.hasSelection && selRes.details) {
+      activeSelectionDetails = selRes.details;
+      const lines = activeSelectionDetails.text.split('\n').length;
+      const chars = activeSelectionDetails.text.length;
+      snapSelectionTitle.textContent = activeSelectionDetails.isCode
+        ? 'Snap Selected Code'
+        : 'Snap Selected Text';
+      const meta = activeSelectionDetails.isCode && activeSelectionDetails.language !== 'auto'
+        ? `${lines} ${lines === 1 ? 'line' : 'lines'} · ${activeSelectionDetails.language}`
+        : `${chars} chars · Create styled card`;
+      snapSelectionSubtitle.textContent = meta;
+      btnSnapSelection.classList.remove('hidden');
+    }
+  } catch (_) {
+    // Ignore on restricted pages
+  }
+
+  // 0. Snap Selected Text / Code
+  btnSnapSelection.addEventListener('click', async () => {
+    if (!activeSelectionDetails) return;
+    try {
+      const response = await chrome.runtime.sendMessage({
+        action: 'open_text_snap',
+        payload: activeSelectionDetails
+      });
+      if (response && !response.success) {
+        showError(response.error || 'Failed to open CodeSnap studio.');
+        return;
+      }
+      window.close();
+    } catch (err) {
+      showError(err.message || 'Error opening CodeSnap studio.');
+    }
+  });
 
   // Cancel capture button
   btnCancelCapture.addEventListener('click', async () => {
