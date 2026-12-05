@@ -15,6 +15,7 @@ Author: Daniel ([github.com/PapaDanielVi](https://github.com/PapaDanielVi))
 ## Table of Contents
 
 - [Features](#features)
+- [Screenshots](#screenshots)
 - [How It Works](#how-it-works)
 - [Manual Installation](#manual-installation)
 - [Usage Guide](#usage-guide)
@@ -34,6 +35,24 @@ Author: Daniel ([github.com/PapaDanielVi](https://github.com/PapaDanielVi))
 - High-DPI and Retina display support: Uses `window.devicePixelRatio` across cropping and stitching coordinates to preserve native pixel resolution.
 - Preview and export workspace: Displays the captured image with fit-to-window and 1:1 scale modes, direct copy to clipboard via the Clipboard API, and PNG or JPEG downloads.
 - Optional auto-download: Toggle setting in the popup to automatically save screenshots to your Downloads directory.
+
+## Screenshots
+
+### Quick-Snap Selection Button
+
+Highlight any code block or text passage on a webpage to trigger the floating quick-snap pill:
+
+<p align="center">
+  <img src="screenshots/codesnap-popup.png" alt="WebShot Quick-Snap Code Selection Pill" width="340">
+</p>
+
+### CodeSnap Studio
+
+Customize themes, background gradients, padding, font size, window controls, and export scale before copying or downloading:
+
+<p align="center">
+  <img src="screenshots/codesnap-studio.png" alt="WebShot CodeSnap Studio Editor" width="760">
+</p>
 
 ## How It Works
 
@@ -149,7 +168,9 @@ website_screen_shot/
 │   ├── icon48.png             # Extension management icon (48x48)
 │   └── icon128.png            # Chrome Web Store icon (128x128)
 ├── screenshots/
-│   └── popup.png              # Extension popup interface preview
+│   ├── popup.png              # Extension popup interface preview
+│   ├── codesnap-popup.png     # Floating quick-snap button on selected code
+│   └── codesnap-studio.png    # CodeSnap studio customization workspace
 └── scripts/
     └── generate_icons.py      # Standalone icon generator script
 ```
