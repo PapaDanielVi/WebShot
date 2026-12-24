@@ -315,6 +315,67 @@ function getSanitizedTag(tag) {
   return cleaned || 'element';
 }
 
+function buildElementPageSteps(metrics) {
+  const { elemDocX, elemDocY, elemWidth, elemHeight, viewportWidth, viewportHeight } = metrics;
+
+  const xSteps = [];
+  if (elemWidth <= viewportWidth) {
+    const xOffset = elemDocX + elemWidth <= viewportWidth ? 0 : Math.max(0, Math.floor(elemDocX));
+    xSteps.push(xOffset);
+  } else {
+    let curX = Math.max(0, Math.floor(elemDocX));
+    const endX = elemDocX + elemWidth;
+    while (curX < endX && xSteps.length < 10) {
+      xSteps.push(curX);
+      if (curX + viewportWidth >= endX) break;
+      curX += viewportWidth;
+    }
+  }
+
+  const ySteps = [];
+  if (elemHeight <= viewportHeight) {
+    const centeredY = Math.max(0, Math.round(elemDocY - (viewportHeight - elemHeight) / 2));
+    ySteps.push(centeredY);
+  } else {
+    let curY = Math.max(0, Math.floor(elemDocY));
+    const endY = elemDocY + elemHeight;
+    while (curY < endY && ySteps.length < 40) {
+      ySteps.push(curY);
+      if (curY + viewportHeight >= endY) break;
+      curY += viewportHeight;
+    }
+  }
+
+  const pageSteps = [];
+  for (const x of xSteps) {
+    for (const y of ySteps) {
+      pageSteps.push({ x, y });
+      if (pageSteps.length >= 40) break;
+    }
+    if (pageSteps.length >= 40) break;
+  }
+  return pageSteps;
+}
+
+function buildElementScrollSteps(contentSize, viewportSize, maxSteps) {
+  const maxScroll = Math.max(0, Math.floor(contentSize - viewportSize));
+  if (maxScroll <= 0 || viewportSize <= 0) {
+    return [0];
+  }
+
+  const stride = Math.max(1, Math.floor(viewportSize));
+  const steps = [];
+  let cur = 0;
+  while (cur < maxScroll && steps.length < maxSteps) {
+    steps.push(cur);
+    cur += stride;
+  }
+  if (steps.length < maxSteps) {
+    steps.push(maxScroll);
+  }
+  return steps;
+}
+
 async function handleCaptureSelectedElement(tab, payload) {
   let tabId = null;
   let needsCleanup = false;
@@ -340,61 +401,65 @@ async function handleCaptureSelectedElement(tab, payload) {
       return { success: true };
     }
 
-    // Scroll/stitch path for off-screen or multi-screen elements
+    // Scroll/stitch path for off-screen, multi-screen, or internally scrollable elements
     needsCleanup = true;
     const metrics = await chrome.tabs.sendMessage(tabId, { action: 'prepare_element_capture' });
     if (!metrics) {
       throw new Error('Failed to measure selected element.');
     }
 
-    const { elemDocX, elemDocY, elemWidth, elemHeight, viewportWidth, viewportHeight, dpr } = metrics;
+    const elemWidth = metrics.elemWidth;
+    const elemHeight = metrics.elemHeight;
+    const dpr = metrics.dpr;
+    const isSelfScroll = Boolean(metrics.scrollable);
 
-    // Build horizontal scroll offsets
-    const xSteps = [];
-    if (elemWidth <= viewportWidth) {
-      const xOffset = elemDocX + elemWidth <= viewportWidth ? 0 : Math.max(0, Math.floor(elemDocX));
-      xSteps.push(xOffset);
+    const pageSteps = buildElementPageSteps(metrics);
+    let steps = [];
+    let finalWidth = elemWidth;
+    let finalHeight = elemHeight;
+
+    if (isSelfScroll) {
+      finalWidth = metrics.scrollWidth;
+      finalHeight = metrics.scrollHeight;
+
+      const xSteps = buildElementScrollSteps(metrics.scrollWidth, metrics.clientWidth, 10);
+      const ySteps = buildElementScrollSteps(metrics.scrollHeight, metrics.clientHeight, 40);
+      const selfSteps = [];
+      for (const scrollLeft of xSteps) {
+        for (const scrollTop of ySteps) {
+          selfSteps.push({ scrollLeft, scrollTop });
+          if (selfSteps.length >= 40) break;
+        }
+        if (selfSteps.length >= 40) break;
+      }
+
+      for (const page of pageSteps) {
+        for (const self of selfSteps) {
+          steps.push({
+            pageX: page.x,
+            pageY: page.y,
+            scrollLeft: self.scrollLeft,
+            scrollTop: self.scrollTop
+          });
+          if (steps.length >= 40) break;
+        }
+        if (steps.length >= 40) break;
+      }
     } else {
-      let curX = Math.max(0, Math.floor(elemDocX));
-      const endX = elemDocX + elemWidth;
-      while (curX < endX && xSteps.length < 10) {
-        xSteps.push(curX);
-        if (curX + viewportWidth >= endX) break;
-        curX += viewportWidth;
-      }
+      steps = pageSteps.map((page) => ({ pageX: page.x, pageY: page.y }));
     }
 
-    // Build vertical scroll offsets
-    const ySteps = [];
-    if (elemHeight <= viewportHeight) {
-      const centeredY = Math.max(0, Math.round(elemDocY - (viewportHeight - elemHeight) / 2));
-      ySteps.push(centeredY);
-    } else {
-      let curY = Math.max(0, Math.floor(elemDocY));
-      const endY = elemDocY + elemHeight;
-      while (curY < endY && ySteps.length < 40) {
-        ySteps.push(curY);
-        if (curY + viewportHeight >= endY) break;
-        curY += viewportHeight;
-      }
+    if (steps.length === 0) {
+      throw new Error('Selected element has no capturable area.');
     }
 
-    const stepCoords = [];
-    for (const x of xSteps) {
-      for (const y of ySteps) {
-        stepCoords.push({ x, y });
-        if (stepCoords.length >= 40) break;
-      }
-      if (stepCoords.length >= 40) break;
-    }
-
-    const isMultiSlice = stepCoords.length > 1;
+    const isMultiSlice = steps.length > 1;
     if (isMultiSlice) {
       activeCaptures.set(tabId, {
         cancelled: false,
         title: 'Capturing Element',
         current: 0,
-        total: stepCoords.length,
+        total: steps.length,
         percent: 0
       });
       try {
@@ -404,7 +469,7 @@ async function handleCaptureSelectedElement(tab, payload) {
     }
 
     const slices = [];
-    for (let i = 0; i < stepCoords.length; i++) {
+    for (let i = 0; i < steps.length; i++) {
       if (isMultiSlice && activeCaptures.get(tabId)?.cancelled) {
         await chrome.tabs.sendMessage(tabId, { action: 'cleanup_element_capture' });
         needsCleanup = false;
@@ -416,12 +481,12 @@ async function handleCaptureSelectedElement(tab, payload) {
       }
 
       if (isMultiSlice) {
-        const percent = Math.round(((i + 1) / stepCoords.length) * 100);
+        const percent = Math.round(((i + 1) / steps.length) * 100);
         activeCaptures.set(tabId, {
-          cancelled: false,
+          cancelled: activeCaptures.get(tabId)?.cancelled || false,
           title: 'Capturing Element',
           current: i + 1,
-          total: stepCoords.length,
+          total: steps.length,
           percent
         });
         try {
@@ -431,17 +496,27 @@ async function handleCaptureSelectedElement(tab, payload) {
           action: 'capture_progress',
           title: 'Capturing Element',
           current: i + 1,
-          total: stepCoords.length,
+          total: steps.length,
           percent
         }).catch(() => {});
       }
 
-      const stepInfo = await chrome.tabs.sendMessage(tabId, {
-        action: 'scroll_element_step',
-        x: stepCoords[i].x,
-        y: stepCoords[i].y,
-        index: i
-      });
+      const step = steps[i];
+      const stepInfo = isSelfScroll
+        ? await chrome.tabs.sendMessage(tabId, {
+            action: 'scroll_element_self_step',
+            scrollLeft: step.scrollLeft,
+            scrollTop: step.scrollTop,
+            pageX: step.pageX,
+            pageY: step.pageY,
+            index: i
+          })
+        : await chrome.tabs.sendMessage(tabId, {
+            action: 'scroll_element_step',
+            x: step.pageX,
+            y: step.pageY,
+            index: i
+          });
 
       if (!stepInfo) {
         throw new Error('Selected element is no longer available.');
@@ -478,7 +553,9 @@ async function handleCaptureSelectedElement(tab, payload) {
       } catch (_) {}
     }
 
-    const finalDataUrl = await stitchElementSlices(slices, elemWidth, elemHeight, dpr);
+    const finalDataUrl = isSelfScroll
+      ? await stitchScrollableElementSlices(slices, finalWidth, finalHeight, dpr)
+      : await stitchElementSlices(slices, elemWidth, elemHeight, dpr);
 
     await processAndPresentScreenshot({
       dataUrl: finalDataUrl,
@@ -728,6 +805,55 @@ async function stitchElementSlices(slices, elemWidth, elemHeight, dpr) {
       const sy = Math.max(0, Math.round(visTop * dpr));
       const dx = Math.max(0, Math.round((visLeft - slice.rectLeft) * dpr));
       const dy = Math.max(0, Math.round((visTop - slice.rectTop) * dpr));
+
+      const rawSw = Math.round((visRight - visLeft) * dpr);
+      const rawSh = Math.round((visBottom - visTop) * dpr);
+
+      const sw = Math.min(rawSw, bmp.width - sx, targetWidth - dx);
+      const sh = Math.min(rawSh, bmp.height - sy, targetHeight - dy);
+
+      if (sw > 0 && sh > 0) {
+        ctx.drawImage(bmp, sx, sy, sw, sh, dx, dy, sw, sh);
+      }
+    }
+
+    bmp.close();
+  }
+
+  const stitchedBlob = await canvas.convertToBlob({ type: 'image/png' });
+  return await blobToDataUrl(stitchedBlob);
+}
+
+async function stitchScrollableElementSlices(slices, scrollWidth, scrollHeight, dpr) {
+  const targetWidth = Math.min(Math.max(1, Math.round(scrollWidth * dpr)), 32768);
+  const targetHeight = Math.min(Math.max(1, Math.round(scrollHeight * dpr)), 32768);
+
+  const canvas = new OffscreenCanvas(targetWidth, targetHeight);
+  const ctx = canvas.getContext('2d');
+
+  for (const slice of slices) {
+    const res = await fetch(slice.dataUrl);
+    const blob = await res.blob();
+    const bmp = await createImageBitmap(blob);
+
+    const clientLeft = slice.clientLeft || 0;
+    const clientTop = slice.clientTop || 0;
+    const boxLeft = slice.rectLeft + clientLeft;
+    const boxTop = slice.rectTop + clientTop;
+
+    const visLeft = Math.max(0, boxLeft);
+    const visTop = Math.max(0, boxTop);
+    const visRight = Math.min(slice.viewportWidth, boxLeft + slice.clientWidth);
+    const visBottom = Math.min(slice.viewportHeight, boxTop + slice.clientHeight);
+
+    if (visRight > visLeft && visBottom > visTop) {
+      const contentX = (slice.scrollLeft || 0) + (visLeft - boxLeft);
+      const contentY = (slice.scrollTop || 0) + (visTop - boxTop);
+
+      const sx = Math.max(0, Math.round(visLeft * dpr));
+      const sy = Math.max(0, Math.round(visTop * dpr));
+      const dx = Math.max(0, Math.round(contentX * dpr));
+      const dy = Math.max(0, Math.round(contentY * dpr));
 
       const rawSw = Math.round((visRight - visLeft) * dpr);
       const rawSh = Math.round((visBottom - visTop) * dpr);

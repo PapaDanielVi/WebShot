@@ -28,7 +28,7 @@ Author: Daniel ([github.com/PapaDanielVi](https://github.com/PapaDanielVi))
 
 - Full-page capture: Measures document dimensions, steps through scroll increments, temporarily disables smooth scrolling, suppresses sticky headers and scrollbars, and stitches the slices into one continuous high-resolution image using an `OffscreenCanvas`.
 - Selected area capture: Injects a crop overlay inside a Shadow DOM so the target website styles cannot interfere. Displays real-time pixel dimensions while dragging.
-- Selected element capture: Inspect-element style hover highlighter inside an isolated Shadow DOM. Displays tag, ID, classes, and dimensions while hovering, supports Up/Down arrow parent/child DOM navigation, and automatically scrolls and stitches elements taller than the viewport.
+- Selected element capture: Inspect-element style hover highlighter inside an isolated Shadow DOM. Displays tag, ID, classes, and dimensions while hovering, supports Up/Down arrow parent/child DOM navigation, and automatically scrolls and stitches elements taller than the viewport. Internally scrollable elements (for example, overflow containers, code panes, and text areas) are scrolled through their full content and stitched into one image.
 - Selected text and code cards (CodeSnap): Highlight any code block or text passage on a webpage to generate a styled, shareable screenshot card. Accessible via the floating quick-snap button (toggleable in popup preferences), the right-click context menu, or the popup action card when text is selected. Includes automatic code/language detection, built-in syntax highlighting, macOS window chrome, gradient or transparent backgrounds, themes, line numbers, editable content, and 1x/2x/3x PNG/JPEG export or clipboard copy.
 - Visible viewport capture: Instant capture of the visible screen area without scrolling.
 - Zero DOM pollution during capture: Progress is reported inside the extension popup and on the Chrome toolbar badge. No floating cards or overlays are injected onto the webpage during full-page capture, preventing the extension from capturing itself.
@@ -79,6 +79,7 @@ Capturing an entire webpage requires handling several browser rendering behavior
 2. Intercepts mouse clicks in the capture phase so clicking buttons or links selects them without triggering page navigation.
 3. Supports keyboard refinement (`ArrowUp` for parent element, `ArrowDown` for child element, `Enter` to capture).
 4. Removes the overlay before capturing. Elements inside the viewport are cropped directly; off-screen or tall components are automatically scrolled, stitched onto an `OffscreenCanvas`, and cropped to exact element bounds while suppressing unrelated sticky overlays.
+5. Elements with internal overflow scrolling (`overflow: auto` or `scroll`) are detected on selection. The extension steps the element's own `scrollLeft` and `scrollTop` through its full scrollable content, captures each view, and stitches the slices into a single image at the element's original scroll position.
 
 ## Manual Installation
 
@@ -192,7 +193,7 @@ make lint
 # Run icon generation and validation checks for local testing
 make dev
 
-# Build a clean distribution zip archive in dist/website_screen_shot-v1.2.0.zip
+# Build a clean distribution zip archive in dist/website_screen_shot-v1.3.0.zip
 make build
 
 # Remove build artifacts and temporary files
@@ -209,7 +210,7 @@ To publish the extension on the Chrome Web Store:
    ```bash
    make build
    ```
-   The archive will be created at `dist/website_screen_shot-v1.2.0.zip`.
+   The archive will be created at `dist/website_screen_shot-v1.3.0.zip`.
 
 2. Log in to the [Chrome Web Store Developer Console](https://chrome.google.com/webstore/devconsole).
 

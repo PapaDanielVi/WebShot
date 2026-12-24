@@ -6,6 +6,9 @@
 
   let originalScrollX = 0;
   let originalScrollY = 0;
+  let savedElementScrollLeft = 0;
+  let savedElementScrollTop = 0;
+  let hasSavedElementScroll = false;
   let hiddenStickyElements = [];
   let isSelectionActive = false;
   let activeSelectedElement = null;
@@ -68,6 +71,16 @@
 
       case 'scroll_element_step':
         handleScrollElementStep(message.x, message.y, message.index).then(sendResponse);
+        return true;
+
+      case 'scroll_element_self_step':
+        handleScrollElementSelfStep(
+          message.scrollLeft,
+          message.scrollTop,
+          message.pageX,
+          message.pageY,
+          message.index
+        ).then(sendResponse);
         return true;
 
       case 'cleanup_element_capture':
@@ -335,6 +348,53 @@
     return false;
   }
 
+  function getElementScrollInfo(el) {
+    const base = {
+      scrollable: false,
+      scrollableX: false,
+      scrollableY: false,
+      scrollWidth: 0,
+      scrollHeight: 0,
+      clientWidth: 0,
+      clientHeight: 0,
+      clientLeft: 0,
+      clientTop: 0,
+      scrollLeft: 0,
+      scrollTop: 0
+    };
+    if (!el || el === document.documentElement || el === document.body) {
+      return base;
+    }
+
+    let style;
+    try {
+      style = window.getComputedStyle(el);
+    } catch (_) {
+      return base;
+    }
+
+    const allowsScroll = (value) => value === 'auto' || value === 'scroll' || value === 'overlay';
+    const canScrollX = allowsScroll(style.overflowX) && el.scrollWidth > el.clientWidth + 1;
+    const canScrollY = allowsScroll(style.overflowY) && el.scrollHeight > el.clientHeight + 1;
+    if (!canScrollX && !canScrollY) {
+      return base;
+    }
+
+    return {
+      scrollable: true,
+      scrollableX: canScrollX,
+      scrollableY: canScrollY,
+      scrollWidth: el.scrollWidth,
+      scrollHeight: el.scrollHeight,
+      clientWidth: el.clientWidth,
+      clientHeight: el.clientHeight,
+      clientLeft: el.clientLeft || 0,
+      clientTop: el.clientTop || 0,
+      scrollLeft: el.scrollLeft || 0,
+      scrollTop: el.scrollTop || 0
+    };
+  }
+
   function startElementSelection() {
     if (isSelectionActive) return;
     isSelectionActive = true;
@@ -556,8 +616,10 @@
         rect.left >= 0 &&
         rect.bottom <= window.innerHeight &&
         rect.right <= window.innerWidth;
+      const scrollInfo = getElementScrollInfo(target);
+      const needsScrollCapture = scrollInfo.scrollable || (!isFixed && !inViewport);
 
-      if (isFixed || inViewport) {
+      if (!needsScrollCapture) {
         const x = Math.max(0, rect.left);
         const y = Math.max(0, rect.top);
         const right = Math.min(window.innerWidth, rect.right);
@@ -724,6 +786,9 @@
 
     originalScrollX = window.scrollX;
     originalScrollY = window.scrollY;
+    savedElementScrollLeft = activeSelectedElement.scrollLeft || 0;
+    savedElementScrollTop = activeSelectedElement.scrollTop || 0;
+    hasSavedElementScroll = true;
     hiddenStickyElements = [];
 
     let style = document.getElementById('__webshot_capture_style');
@@ -751,6 +816,8 @@
       return null;
     }
 
+    const scrollInfo = getElementScrollInfo(activeSelectedElement);
+
     return {
       elemDocX: Math.max(0, rect.left + window.scrollX),
       elemDocY: Math.max(0, rect.top + window.scrollY),
@@ -758,7 +825,8 @@
       elemHeight: rect.height,
       viewportWidth: window.innerWidth,
       viewportHeight: window.innerHeight,
-      dpr: window.devicePixelRatio || 1
+      dpr: window.devicePixelRatio || 1,
+      ...scrollInfo
     };
   }
 
@@ -785,8 +853,52 @@
     };
   }
 
+  async function handleScrollElementSelfStep(scrollLeft, scrollTop, pageX, pageY, index) {
+    if (index === 0 && hiddenStickyElements.length === 0) {
+      hideStickyAndFixed(activeSelectedElement);
+    }
+
+    if (!activeSelectedElement || !activeSelectedElement.isConnected) {
+      return null;
+    }
+
+    activeSelectedElement.scrollLeft = scrollLeft;
+    activeSelectedElement.scrollTop = scrollTop;
+    window.scrollTo(pageX, pageY);
+    await new Promise((r) => setTimeout(r, 220));
+
+    if (!activeSelectedElement || !activeSelectedElement.isConnected) {
+      return null;
+    }
+
+    const rect = activeSelectedElement.getBoundingClientRect();
+    return {
+      rectLeft: rect.left,
+      rectTop: rect.top,
+      rectWidth: rect.width,
+      rectHeight: rect.height,
+      clientLeft: activeSelectedElement.clientLeft || 0,
+      clientTop: activeSelectedElement.clientTop || 0,
+      clientWidth: activeSelectedElement.clientWidth,
+      clientHeight: activeSelectedElement.clientHeight,
+      scrollLeft: activeSelectedElement.scrollLeft,
+      scrollTop: activeSelectedElement.scrollTop,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight
+    };
+  }
+
   function cleanupElementCapture() {
     cleanupFullPage();
+    if (activeSelectedElement && hasSavedElementScroll) {
+      try {
+        activeSelectedElement.scrollLeft = savedElementScrollLeft;
+        activeSelectedElement.scrollTop = savedElementScrollTop;
+      } catch (_) {
+        // Element might have been detached
+      }
+    }
+    hasSavedElementScroll = false;
     activeSelectedElement = null;
   }
 
