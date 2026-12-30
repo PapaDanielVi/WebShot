@@ -6,12 +6,15 @@
 
   let originalScrollX = 0;
   let originalScrollY = 0;
-  let savedElementScrollLeft = 0;
-  let savedElementScrollTop = 0;
-  let hasSavedElementScroll = false;
+  let savedContainerScrollLeft = 0;
+  let savedContainerScrollTop = 0;
+  let hasSavedContainerScroll = false;
   let hiddenStickyElements = [];
+  let hiddenStickySet = new Set();
   let isSelectionActive = false;
   let activeSelectedElement = null;
+  let activeScrollContainer = null;
+  let activeCaptureStrategy = 'window';
   let showSelectionSnapEnabled = true;
   let selectionSnapHost = null;
   let selectionCheckTimer = null;
@@ -70,17 +73,7 @@
         return true;
 
       case 'scroll_element_step':
-        handleScrollElementStep(message.x, message.y, message.index).then(sendResponse);
-        return true;
-
-      case 'scroll_element_self_step':
-        handleScrollElementSelfStep(
-          message.scrollLeft,
-          message.scrollTop,
-          message.pageX,
-          message.pageY,
-          message.index
-        ).then(sendResponse);
+        handleScrollElementStep(message).then(sendResponse);
         return true;
 
       case 'cleanup_element_capture':
@@ -310,6 +303,23 @@
   // Element Selection (Inspect Element Style) Logic
   // ---------------------------------------------------------------------------
 
+  const PDF_OVERLAY_SELECTOR =
+    '.react-pdf__Page__textContent, .react-pdf__Page__annotations, .rpv-core__text-layer, .rpv-core__annotation-layer, .textLayer, .annotationLayer';
+  const PDF_PAGE_SELECTOR =
+    '.react-pdf__Page, .rpv-core__page-layer, .page[data-page-number]';
+  const PDF_VIEWER_SCROLL_SELECTOR =
+    '.rpv-core__inner-pages, .react-pdf__Document';
+
+  function resolvePdfInteractiveTarget(el) {
+    if (!el || typeof el.closest !== 'function') return el;
+    // When hovering over transparent PDF text/annotation layers, promote to the PDF page
+    if (el.closest(PDF_OVERLAY_SELECTOR)) {
+      const pdfPage = el.closest(PDF_PAGE_SELECTOR);
+      if (pdfPage) return pdfPage;
+    }
+    return el;
+  }
+
   function getDeepElementFromPoint(x, y, ignoredHost) {
     let el = document.elementFromPoint(x, y);
     while (el && el !== ignoredHost && el.shadowRoot) {
@@ -320,7 +330,10 @@
     if (!el || el === ignoredHost || (ignoredHost && ignoredHost.contains(el))) {
       return null;
     }
-    return el;
+    if (el.id && el.id.startsWith('__webshot_')) {
+      return null;
+    }
+    return resolvePdfInteractiveTarget(el);
   }
 
   function getElementDescriptor(el) {
@@ -365,6 +378,9 @@
     if (!el || el === document.documentElement || el === document.body) {
       return base;
     }
+    if (el.clientWidth <= 0 || el.clientHeight <= 0) {
+      return base;
+    }
 
     let style;
     try {
@@ -374,8 +390,8 @@
     }
 
     const allowsScroll = (value) => value === 'auto' || value === 'scroll' || value === 'overlay';
-    const canScrollX = allowsScroll(style.overflowX) && el.scrollWidth > el.clientWidth + 1;
-    const canScrollY = allowsScroll(style.overflowY) && el.scrollHeight > el.clientHeight + 1;
+    const canScrollX = allowsScroll(style.overflowX) && el.scrollWidth > el.clientWidth + 2;
+    const canScrollY = allowsScroll(style.overflowY) && el.scrollHeight > el.clientHeight + 2;
     if (!canScrollX && !canScrollY) {
       return base;
     }
@@ -393,6 +409,359 @@
       scrollLeft: el.scrollLeft || 0,
       scrollTop: el.scrollTop || 0
     };
+  }
+
+  function computeVisibleClipRect(el) {
+    let left = 0;
+    let top = 0;
+    let right = window.innerWidth;
+    let bottom = window.innerHeight;
+
+    let node = el;
+    let isNodeFixed = false;
+    try {
+      isNodeFixed = window.getComputedStyle(node).position === 'fixed';
+    } catch (_) {}
+
+    let anc = node ? node.parentElement : null;
+    while (anc && anc !== document.documentElement && anc !== document.body) {
+      let s;
+      try {
+        s = window.getComputedStyle(anc);
+      } catch (_) {
+        break;
+      }
+
+      if (isNodeFixed) {
+        // Fixed elements are only clipped by ancestors that establish a containing block
+        const createsContainingBlock =
+          (s.transform && s.transform !== 'none') ||
+          (s.filter && s.filter !== 'none') ||
+          (s.perspective && s.perspective !== 'none');
+        if (!createsContainingBlock) {
+          anc = anc.parentElement;
+          continue;
+        }
+        isNodeFixed = false;
+      }
+
+      const clipsX =
+        s.overflowX === 'hidden' ||
+        s.overflowX === 'clip' ||
+        s.overflowX === 'auto' ||
+        s.overflowX === 'scroll' ||
+        s.overflowX === 'overlay';
+      const clipsY =
+        s.overflowY === 'hidden' ||
+        s.overflowY === 'clip' ||
+        s.overflowY === 'auto' ||
+        s.overflowY === 'scroll' ||
+        s.overflowY === 'overlay';
+
+      if (clipsX || clipsY) {
+        const r = anc.getBoundingClientRect();
+        const innerLeft = r.left + (anc.clientLeft || 0);
+        const innerTop = r.top + (anc.clientTop || 0);
+        const innerRight = innerLeft + (anc.clientWidth || r.width);
+        const innerBottom = innerTop + (anc.clientHeight || r.height);
+
+        if (clipsX) {
+          left = Math.max(left, innerLeft);
+          right = Math.min(right, innerRight);
+        }
+        if (clipsY) {
+          top = Math.max(top, innerTop);
+          bottom = Math.min(bottom, innerBottom);
+        }
+      }
+
+      if (s.position === 'fixed') {
+        isNodeFixed = true;
+      }
+      anc = anc.parentElement;
+    }
+
+    return { left, top, right, bottom };
+  }
+
+  function computeElementInnerClipRect(el) {
+    const parentClip = computeVisibleClipRect(el);
+    const rect = el.getBoundingClientRect();
+    const innerLeft = rect.left + (el.clientLeft || 0);
+    const innerTop = rect.top + (el.clientTop || 0);
+    const innerRight = innerLeft + (el.clientWidth || rect.width);
+    const innerBottom = innerTop + (el.clientHeight || rect.height);
+
+    return {
+      left: Math.max(parentClip.left, innerLeft),
+      top: Math.max(parentClip.top, innerTop),
+      right: Math.min(parentClip.right, innerRight),
+      bottom: Math.min(parentClip.bottom, innerBottom)
+    };
+  }
+
+  function findDominantScrollableDescendant(target) {
+    if (!target || typeof target.getBoundingClientRect !== 'function') return null;
+    const targetRect = target.getBoundingClientRect();
+    if (targetRect.width <= 0 || targetRect.height <= 0) return null;
+
+    // Prefer well-known PDF viewer scroll containers if present inside target
+    if (typeof target.querySelector === 'function') {
+      const pdfScroller = target.querySelector(PDF_VIEWER_SCROLL_SELECTOR);
+      if (pdfScroller && getElementScrollInfo(pdfScroller).scrollable) {
+        return pdfScroller;
+      }
+    }
+
+    // BFS up to depth 4 to find a dominant scrollable container inside a non-scrollable wrapper
+    const queue = [{ el: target, depth: 0 }];
+    let best = null;
+    let bestArea = 0;
+
+    while (queue.length > 0) {
+      const { el, depth } = queue.shift();
+      if (depth >= 4) continue;
+
+      for (const child of el.children) {
+        if (!child || (child.id && child.id.startsWith('__webshot_'))) continue;
+        const r = child.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+
+        const info = getElementScrollInfo(child);
+        if (info.scrollable) {
+          const widthRatio = r.width / targetRect.width;
+          const heightRatio = r.height / targetRect.height;
+          if (widthRatio >= 0.6 && heightRatio >= 0.55) {
+            const area = r.width * r.height;
+            if (area > bestArea) {
+              bestArea = area;
+              best = child;
+            }
+          }
+        } else {
+          queue.push({ el: child, depth: depth + 1 });
+        }
+      }
+    }
+
+    return best;
+  }
+
+  function findScrollableAncestor(target) {
+    if (!target) return null;
+    const tRect = target.getBoundingClientRect();
+    let anc = target.parentElement;
+
+    while (anc && anc !== document.documentElement && anc !== document.body) {
+      const info = getElementScrollInfo(anc);
+      if (info.scrollable) {
+        const aRect = anc.getBoundingClientRect();
+        const innerLeft = aRect.left + (anc.clientLeft || 0);
+        const innerTop = aRect.top + (anc.clientTop || 0);
+        const innerRight = innerLeft + anc.clientWidth;
+        const innerBottom = innerTop + anc.clientHeight;
+
+        const clippedY = info.scrollableY && (tRect.top < innerTop - 2 || tRect.bottom > innerBottom + 2);
+        const clippedX = info.scrollableX && (tRect.left < innerLeft - 2 || tRect.right > innerRight + 2);
+        if (clippedY || clippedX) {
+          return anc;
+        }
+      }
+      anc = anc.parentElement;
+    }
+
+    return null;
+  }
+
+  function resolveElementCapturePlan(target) {
+    const selfInfo = getElementScrollInfo(target);
+    if (selfInfo.scrollable) {
+      return {
+        strategy: 'self',
+        captureEl: target,
+        scrollContainer: target
+      };
+    }
+
+    const rect = target.getBoundingClientRect();
+    const isFixed = isElementFixed(target);
+
+    // Check if target is a wrapper around a single dominant scrollable child (e.g. react-pdf-viewer)
+    if (rect.height <= window.innerHeight + 4 && rect.width <= window.innerWidth + 4) {
+      const descScroller = findDominantScrollableDescendant(target);
+      if (descScroller) {
+        return {
+          strategy: 'self',
+          captureEl: descScroller,
+          scrollContainer: descScroller
+        };
+      }
+    }
+
+    // Check if target is a tall/wide element living inside a scrollable ancestor container
+    const ancScroller = findScrollableAncestor(target);
+    if (ancScroller) {
+      return {
+        strategy: 'ancestor',
+        captureEl: target,
+        scrollContainer: ancScroller
+      };
+    }
+
+    const clip = computeVisibleClipRect(target);
+    const fullyVisibleInClip =
+      rect.top >= clip.top - 1 &&
+      rect.left >= clip.left - 1 &&
+      rect.bottom <= clip.bottom + 1 &&
+      rect.right <= clip.right + 1;
+
+    if (isFixed || fullyVisibleInClip) {
+      return {
+        strategy: 'viewport',
+        captureEl: target,
+        scrollContainer: null
+      };
+    }
+
+    return {
+      strategy: 'window',
+      captureEl: target,
+      scrollContainer: null
+    };
+  }
+
+  function isRectIntersecting(a, b) {
+    return a.right > b.left && a.left < b.right && a.bottom > b.top && a.top < b.bottom;
+  }
+
+  function isCanvasPainted(canvas) {
+    if (!canvas || canvas.width <= 0 || canvas.height <= 0) {
+      return false;
+    }
+    let ctx;
+    try {
+      ctx = canvas.getContext('2d', { willReadFrequently: true }) || canvas.getContext('2d');
+    } catch (_) {
+      return true;
+    }
+    if (!ctx) {
+      // WebGL or transferred OffscreenCanvas: cannot sample 2D pixels, assume painted
+      return true;
+    }
+
+    const fractions = [0.2, 0.5, 0.8];
+    try {
+      for (const fx of fractions) {
+        for (const fy of fractions) {
+          const x = Math.min(canvas.width - 1, Math.max(0, Math.floor(canvas.width * fx)));
+          const y = Math.min(canvas.height - 1, Math.max(0, Math.floor(canvas.height * fy)));
+          const pixel = ctx.getImageData(x, y, 1, 1).data;
+          if (pixel[3] > 0) {
+            return true;
+          }
+        }
+      }
+      return false;
+    } catch (_) {
+      // Cross-origin tainted canvas: treat as ready
+      return true;
+    }
+  }
+
+  function checkVisibleContentReady(rootEl, clipRect) {
+    const scope = rootEl && typeof rootEl.querySelectorAll === 'function' ? rootEl : document;
+
+    // 1. Check visible PDF / component loading spinners
+    const loaders = scope.querySelectorAll(
+      '.react-pdf__message--loading, .rpv-core__spinner, .rpv-core__doc-loading, [data-testid="core__page-layer-loading"], [aria-busy="true"]'
+    );
+    for (const loader of loaders) {
+      const r = loader.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0 && isRectIntersecting(r, clipRect)) {
+        const s = window.getComputedStyle(loader);
+        if (s.display !== 'none' && s.visibility !== 'hidden' && parseFloat(s.opacity) > 0) {
+          return false;
+        }
+      }
+    }
+
+    // 2. Check visible react-pdf / react-pdf-viewer / pdf.js pages have painted canvases or SVGs
+    const pdfPages = scope.querySelectorAll(PDF_PAGE_SELECTOR);
+    if (pdfPages.length > 0) {
+      for (const page of pdfPages) {
+        const r = page.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0 || !isRectIntersecting(r, clipRect)) {
+          continue;
+        }
+        const canvas = page.querySelector('canvas');
+        if (canvas) {
+          const cs = window.getComputedStyle(canvas);
+          if (cs.visibility === 'hidden' || cs.display === 'none' || !isCanvasPainted(canvas)) {
+            return false;
+          }
+          continue;
+        }
+        const svg = page.querySelector('svg');
+        if (svg && svg.childNodes.length > 0) {
+          continue;
+        }
+        // PDF page container is visible in viewport but neither canvas nor svg has mounted yet
+        return false;
+      }
+    }
+
+    // 3. Check standalone react-pdf canvases directly if user selected a canvas or inner layer
+    const canvases = scope.querySelectorAll('canvas.react-pdf__Page__canvas, .rpv-core__canvas-layer canvas');
+    for (const canvas of canvases) {
+      const r = canvas.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0 && isRectIntersecting(r, clipRect)) {
+        if (!isCanvasPainted(canvas)) {
+          return false;
+        }
+      }
+    }
+
+    // 4. Check visible images have finished loading
+    const imgs = scope.querySelectorAll('img');
+    for (const img of imgs) {
+      if (!img.currentSrc && !img.src) continue;
+      const r = img.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0 && isRectIntersecting(r, clipRect)) {
+        if (!img.complete) {
+          return false;
+        }
+      }
+    }
+
+    return true;
+  }
+
+  function waitTwoAnimationFrames() {
+    return new Promise((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(resolve));
+    });
+  }
+
+  async function waitForVisibleContentReady(rootEl, clipRect, baseDelayMs = 200, maxWaitMs = 2500) {
+    await new Promise((r) => setTimeout(r, baseDelayMs));
+    await waitTwoAnimationFrames();
+
+    const deadline = Date.now() + maxWaitMs;
+    let waitedForAsync = false;
+
+    while (Date.now() < deadline) {
+      if (checkVisibleContentReady(rootEl, clipRect)) {
+        break;
+      }
+      waitedForAsync = true;
+      await new Promise((r) => setTimeout(r, 110));
+    }
+
+    // Give PDF.js text/annotation layers a short settle beat after canvas paint completes
+    if (waitedForAsync) {
+      await new Promise((r) => setTimeout(r, 150));
+      await waitTwoAnimationFrames();
+    }
   }
 
   function startElementSelection() {
@@ -556,7 +925,12 @@
       tagSpan.textContent = tag;
       metaSpan.textContent = `${id}${classes}`;
       metaSpan.style.display = id || classes ? 'inline' : 'none';
-      dimSpan.textContent = `${Math.round(rect.width)} × ${Math.round(rect.height)}`;
+      const selfScroll = getElementScrollInfo(el);
+      if (selfScroll.scrollable) {
+        dimSpan.textContent = `${Math.round(rect.width)} × ${Math.round(rect.height)} (scroll ${Math.round(selfScroll.scrollHeight)}px)`;
+      } else {
+        dimSpan.textContent = `${Math.round(rect.width)} × ${Math.round(rect.height)}`;
+      }
 
       tooltip.style.display = 'flex';
       const tipRect = tooltip.getBoundingClientRect();
@@ -610,20 +984,14 @@
 
       const dpr = window.devicePixelRatio || 1;
       const tag = target.tagName ? target.tagName.toLowerCase() : 'element';
-      const isFixed = isElementFixed(target);
-      const inViewport =
-        rect.top >= 0 &&
-        rect.left >= 0 &&
-        rect.bottom <= window.innerHeight &&
-        rect.right <= window.innerWidth;
-      const scrollInfo = getElementScrollInfo(target);
-      const needsScrollCapture = scrollInfo.scrollable || (!isFixed && !inViewport);
+      const plan = resolveElementCapturePlan(target);
 
-      if (!needsScrollCapture) {
-        const x = Math.max(0, rect.left);
-        const y = Math.max(0, rect.top);
-        const right = Math.min(window.innerWidth, rect.right);
-        const bottom = Math.min(window.innerHeight, rect.bottom);
+      if (plan.strategy === 'viewport') {
+        const clip = computeVisibleClipRect(target);
+        const x = Math.max(clip.left, rect.left);
+        const y = Math.max(clip.top, rect.top);
+        const right = Math.min(clip.right, rect.right);
+        const bottom = Math.min(clip.bottom, rect.bottom);
         const width = right - x;
         const height = bottom - y;
 
@@ -645,13 +1013,16 @@
         return;
       }
 
-      activeSelectedElement = target;
+      activeSelectedElement = plan.captureEl;
+      activeScrollContainer = plan.scrollContainer;
+      activeCaptureStrategy = plan.strategy;
 
       requestAnimationFrame(() => {
         requestAnimationFrame(() => {
           chrome.runtime.sendMessage({
             action: 'capture_selected_element',
             mode: 'scroll',
+            strategy: plan.strategy,
             tag
           });
         });
@@ -778,19 +1149,7 @@
     window.addEventListener('resize', onScrollOrResize, true);
   }
 
-  async function handlePrepareElementCapture() {
-    removeSelectionSnapPill();
-    if (!activeSelectedElement || !activeSelectedElement.isConnected) {
-      return null;
-    }
-
-    originalScrollX = window.scrollX;
-    originalScrollY = window.scrollY;
-    savedElementScrollLeft = activeSelectedElement.scrollLeft || 0;
-    savedElementScrollTop = activeSelectedElement.scrollTop || 0;
-    hasSavedElementScroll = true;
-    hiddenStickyElements = [];
-
+  function injectCaptureStyle() {
     let style = document.getElementById('__webshot_capture_style');
     if (!style) {
       style = document.createElement('style');
@@ -798,91 +1157,291 @@
       style.textContent = `
         * {
           scroll-behavior: auto !important;
-        }
-        ::-webkit-scrollbar {
-          display: none !important;
-        }
-        html {
           scrollbar-width: none !important;
+        }
+        *::-webkit-scrollbar {
+          display: none !important;
+          width: 0 !important;
+          height: 0 !important;
         }
       `;
       document.head.appendChild(style);
     }
+  }
 
+  async function ensureElementInWindowViewport(el) {
+    if (!el || isElementFixed(el)) return;
+    const rect = el.getBoundingClientRect();
+    const fullyInWindow =
+      rect.top >= 0 &&
+      rect.left >= 0 &&
+      rect.bottom <= window.innerHeight &&
+      rect.right <= window.innerWidth;
+    if (fullyInWindow) return;
+
+    const docX = Math.max(0, rect.left + window.scrollX);
+    const docY = Math.max(0, rect.top + window.scrollY);
+    const targetX = rect.width <= window.innerWidth && docX + rect.width <= window.innerWidth
+      ? 0
+      : Math.floor(docX);
+    const targetY = rect.height <= window.innerHeight
+      ? Math.max(0, Math.round(docY - (window.innerHeight - rect.height) / 2))
+      : Math.floor(docY);
+
+    window.scrollTo(targetX, targetY);
+    await new Promise((r) => setTimeout(r, 120));
+  }
+
+  async function handlePrepareElementCapture() {
+    removeSelectionSnapPill();
+    if (!activeSelectedElement || !activeSelectedElement.isConnected) {
+      return null;
+    }
+    if (activeScrollContainer && !activeScrollContainer.isConnected) {
+      return null;
+    }
+
+    originalScrollX = window.scrollX;
+    originalScrollY = window.scrollY;
+    hiddenStickyElements = [];
+    hiddenStickySet = new Set();
+
+    if (activeScrollContainer) {
+      savedContainerScrollLeft = activeScrollContainer.scrollLeft || 0;
+      savedContainerScrollTop = activeScrollContainer.scrollTop || 0;
+      hasSavedContainerScroll = true;
+    } else {
+      hasSavedContainerScroll = false;
+    }
+
+    injectCaptureStyle();
     await new Promise((r) => setTimeout(r, 100));
 
+    const strategy = activeCaptureStrategy;
+    const dpr = window.devicePixelRatio || 1;
+
+    if (strategy === 'self' && activeScrollContainer) {
+      await ensureElementInWindowViewport(activeScrollContainer);
+      const sc = activeScrollContainer;
+      sc.scrollLeft = 0;
+      sc.scrollTop = 0;
+      sc.dispatchEvent(new Event('scroll'));
+
+      const clip = computeElementInnerClipRect(sc);
+      await waitForVisibleContentReady(sc, clip, 140, 2000);
+
+      const rect = sc.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      const freshClip = computeElementInnerClipRect(sc);
+
+      return {
+        strategy: 'self',
+        totalWidth: sc.scrollWidth,
+        totalHeight: sc.scrollHeight,
+        clientWidth: sc.clientWidth,
+        clientHeight: sc.clientHeight,
+        elemDocX: Math.max(0, rect.left + window.scrollX),
+        elemDocY: Math.max(0, rect.top + window.scrollY),
+        elemWidth: rect.width,
+        elemHeight: rect.height,
+        clipWidth: Math.max(1, freshClip.right - freshClip.left),
+        clipHeight: Math.max(1, freshClip.bottom - freshClip.top),
+        baseWindowX: window.scrollX,
+        baseWindowY: window.scrollY,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+        dpr
+      };
+    }
+
+    if (strategy === 'ancestor' && activeScrollContainer) {
+      await ensureElementInWindowViewport(activeScrollContainer);
+      const sc = activeScrollContainer;
+      const scRect = sc.getBoundingClientRect();
+      const scInnerLeft = scRect.left + (sc.clientLeft || 0);
+      const scInnerTop = scRect.top + (sc.clientTop || 0);
+      const tRect = activeSelectedElement.getBoundingClientRect();
+
+      const startScrollLeft = Math.max(0, Math.floor(tRect.left - scInnerLeft + sc.scrollLeft));
+      const startScrollTop = Math.max(0, Math.floor(tRect.top - scInnerTop + sc.scrollTop));
+
+      sc.scrollLeft = startScrollLeft;
+      sc.scrollTop = startScrollTop;
+      sc.dispatchEvent(new Event('scroll'));
+
+      const clip = computeVisibleClipRect(activeSelectedElement);
+      await waitForVisibleContentReady(activeSelectedElement, clip, 140, 2000);
+
+      const freshRect = activeSelectedElement.getBoundingClientRect();
+      if (freshRect.width <= 0 || freshRect.height <= 0) return null;
+      const freshClip = computeVisibleClipRect(activeSelectedElement);
+
+      return {
+        strategy: 'ancestor',
+        totalWidth: freshRect.width,
+        totalHeight: freshRect.height,
+        startScrollLeft,
+        startScrollTop,
+        containerScrollWidth: sc.scrollWidth,
+        containerScrollHeight: sc.scrollHeight,
+        clipWidth: Math.max(1, freshClip.right - freshClip.left),
+        clipHeight: Math.max(1, freshClip.bottom - freshClip.top),
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+        dpr
+      };
+    }
+
+    // Window-scrolled element
     const rect = activeSelectedElement.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) {
       return null;
     }
 
-    const scrollInfo = getElementScrollInfo(activeSelectedElement);
+    const elemDocX = Math.max(0, rect.left + window.scrollX);
+    const elemDocY = Math.max(0, rect.top + window.scrollY);
+    const startPageX = rect.width <= window.innerWidth && elemDocX + rect.width <= window.innerWidth
+      ? 0
+      : Math.floor(elemDocX);
+    const startPageY = rect.height <= window.innerHeight
+      ? Math.max(0, Math.round(elemDocY - (window.innerHeight - rect.height) / 2))
+      : Math.floor(elemDocY);
+
+    window.scrollTo(startPageX, startPageY);
+    const clip = computeVisibleClipRect(activeSelectedElement);
+    await waitForVisibleContentReady(activeSelectedElement, clip, 140, 2000);
+
+    const freshRect = activeSelectedElement.getBoundingClientRect();
+    const freshClip = computeVisibleClipRect(activeSelectedElement);
 
     return {
-      elemDocX: Math.max(0, rect.left + window.scrollX),
-      elemDocY: Math.max(0, rect.top + window.scrollY),
-      elemWidth: rect.width,
-      elemHeight: rect.height,
+      strategy: 'window',
+      elemDocX: Math.max(0, freshRect.left + window.scrollX),
+      elemDocY: Math.max(0, freshRect.top + window.scrollY),
+      startPageX,
+      startPageY,
+      totalWidth: freshRect.width,
+      totalHeight: freshRect.height,
+      clipWidth: Math.max(1, freshClip.right - freshClip.left),
+      clipHeight: Math.max(1, freshClip.bottom - freshClip.top),
       viewportWidth: window.innerWidth,
       viewportHeight: window.innerHeight,
-      dpr: window.devicePixelRatio || 1,
-      ...scrollInfo
+      dpr
     };
   }
 
-  async function handleScrollElementStep(x, y, index) {
-    if (index === 0 && hiddenStickyElements.length === 0) {
-      hideStickyAndFixed(activeSelectedElement);
-    }
-
-    window.scrollTo(x, y);
-    await new Promise((r) => setTimeout(r, 220));
-
+  async function handleScrollElementStep(params) {
     if (!activeSelectedElement || !activeSelectedElement.isConnected) {
       return null;
     }
 
+    const strategy = params.strategy || activeCaptureStrategy;
+    const index = params.index || 0;
+
+    // On step 0, hide unrelated fixed/sticky overlays outside our target/container
+    if (index === 0) {
+      hideStickyAndFixed(activeScrollContainer || activeSelectedElement, activeSelectedElement);
+    } else if (index === 1) {
+      // On subsequent slices, also hide internal sticky headers so they do not repeat
+      hideInternalStickyElements(activeScrollContainer || activeSelectedElement);
+    }
+
+    if (strategy === 'self' && activeScrollContainer) {
+      const sc = activeScrollContainer;
+      if (!sc.isConnected) return null;
+
+      if (typeof params.pageX === 'number' && typeof params.pageY === 'number') {
+        window.scrollTo(params.pageX, params.pageY);
+      }
+      sc.scrollLeft = params.scrollLeft || 0;
+      sc.scrollTop = params.scrollTop || 0;
+      sc.dispatchEvent(new Event('scroll'));
+
+      const clip = computeElementInnerClipRect(sc);
+      await waitForVisibleContentReady(sc, clip, 200, 2500);
+
+      if (!sc.isConnected) return null;
+      const rect = sc.getBoundingClientRect();
+      const freshClip = computeElementInnerClipRect(sc);
+
+      return {
+        strategy: 'self',
+        rectLeft: rect.left,
+        rectTop: rect.top,
+        rectWidth: rect.width,
+        rectHeight: rect.height,
+        clientLeft: sc.clientLeft || 0,
+        clientTop: sc.clientTop || 0,
+        clientWidth: sc.clientWidth,
+        clientHeight: sc.clientHeight,
+        scrollLeft: sc.scrollLeft,
+        scrollTop: sc.scrollTop,
+        scrollWidth: sc.scrollWidth,
+        scrollHeight: sc.scrollHeight,
+        windowX: window.scrollX,
+        windowY: window.scrollY,
+        clipLeft: freshClip.left,
+        clipTop: freshClip.top,
+        clipRight: freshClip.right,
+        clipBottom: freshClip.bottom,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight
+      };
+    }
+
+    if (strategy === 'ancestor' && activeScrollContainer) {
+      const sc = activeScrollContainer;
+      if (!sc.isConnected) return null;
+
+      sc.scrollLeft = params.scrollLeft || 0;
+      sc.scrollTop = params.scrollTop || 0;
+      sc.dispatchEvent(new Event('scroll'));
+
+      const clip = computeVisibleClipRect(activeSelectedElement);
+      await waitForVisibleContentReady(activeSelectedElement, clip, 200, 2500);
+
+      if (!activeSelectedElement.isConnected) return null;
+      const rect = activeSelectedElement.getBoundingClientRect();
+      const freshClip = computeVisibleClipRect(activeSelectedElement);
+
+      return {
+        strategy: 'ancestor',
+        rectLeft: rect.left,
+        rectTop: rect.top,
+        rectWidth: rect.width,
+        rectHeight: rect.height,
+        scrollLeft: sc.scrollLeft,
+        scrollTop: sc.scrollTop,
+        clipLeft: freshClip.left,
+        clipTop: freshClip.top,
+        clipRight: freshClip.right,
+        clipBottom: freshClip.bottom,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight
+      };
+    }
+
+    // Window scroll
+    window.scrollTo(params.pageX || 0, params.pageY || 0);
+    const clip = computeVisibleClipRect(activeSelectedElement);
+    await waitForVisibleContentReady(activeSelectedElement, clip, 200, 2500);
+
+    if (!activeSelectedElement.isConnected) return null;
     const rect = activeSelectedElement.getBoundingClientRect();
+    const freshClip = computeVisibleClipRect(activeSelectedElement);
+
     return {
+      strategy: 'window',
       rectLeft: rect.left,
       rectTop: rect.top,
       rectWidth: rect.width,
       rectHeight: rect.height,
-      viewportWidth: window.innerWidth,
-      viewportHeight: window.innerHeight
-    };
-  }
-
-  async function handleScrollElementSelfStep(scrollLeft, scrollTop, pageX, pageY, index) {
-    if (index === 0 && hiddenStickyElements.length === 0) {
-      hideStickyAndFixed(activeSelectedElement);
-    }
-
-    if (!activeSelectedElement || !activeSelectedElement.isConnected) {
-      return null;
-    }
-
-    activeSelectedElement.scrollLeft = scrollLeft;
-    activeSelectedElement.scrollTop = scrollTop;
-    window.scrollTo(pageX, pageY);
-    await new Promise((r) => setTimeout(r, 220));
-
-    if (!activeSelectedElement || !activeSelectedElement.isConnected) {
-      return null;
-    }
-
-    const rect = activeSelectedElement.getBoundingClientRect();
-    return {
-      rectLeft: rect.left,
-      rectTop: rect.top,
-      rectWidth: rect.width,
-      rectHeight: rect.height,
-      clientLeft: activeSelectedElement.clientLeft || 0,
-      clientTop: activeSelectedElement.clientTop || 0,
-      clientWidth: activeSelectedElement.clientWidth,
-      clientHeight: activeSelectedElement.clientHeight,
-      scrollLeft: activeSelectedElement.scrollLeft,
-      scrollTop: activeSelectedElement.scrollTop,
+      scrollLeft: window.scrollX,
+      scrollTop: window.scrollY,
+      clipLeft: freshClip.left,
+      clipTop: freshClip.top,
+      clipRight: freshClip.right,
+      clipBottom: freshClip.bottom,
       viewportWidth: window.innerWidth,
       viewportHeight: window.innerHeight
     };
@@ -890,16 +1449,18 @@
 
   function cleanupElementCapture() {
     cleanupFullPage();
-    if (activeSelectedElement && hasSavedElementScroll) {
+    if (activeScrollContainer && hasSavedContainerScroll) {
       try {
-        activeSelectedElement.scrollLeft = savedElementScrollLeft;
-        activeSelectedElement.scrollTop = savedElementScrollTop;
+        activeScrollContainer.scrollLeft = savedContainerScrollLeft;
+        activeScrollContainer.scrollTop = savedContainerScrollTop;
       } catch (_) {
         // Element might have been detached
       }
     }
-    hasSavedElementScroll = false;
+    hasSavedContainerScroll = false;
+    activeScrollContainer = null;
     activeSelectedElement = null;
+    activeCaptureStrategy = 'window';
   }
 
   // ---------------------------------------------------------------------------
@@ -911,31 +1472,21 @@
     originalScrollX = window.scrollX;
     originalScrollY = window.scrollY;
     hiddenStickyElements = [];
+    hiddenStickySet = new Set();
 
     // Inject temporary styles to disable smooth scrolling and hide scrollbars
-    let style = document.getElementById('__webshot_capture_style');
-    if (!style) {
-      style = document.createElement('style');
-      style.id = '__webshot_capture_style';
-      style.textContent = `
-        * {
-          scroll-behavior: auto !important;
-        }
-        ::-webkit-scrollbar {
-          display: none !important;
-        }
-        html {
-          scrollbar-width: none !important;
-        }
-      `;
-      document.head.appendChild(style);
-    }
+    injectCaptureStyle();
 
     // Scroll to top
     window.scrollTo(0, 0);
 
-    // Give the page 150ms to settle after scrolling to top
-    await new Promise((r) => setTimeout(r, 150));
+    // Give the page time to settle after scrolling to top
+    await waitForVisibleContentReady(
+      document.body,
+      { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight },
+      150,
+      2000
+    );
 
     const doc = document.documentElement;
     const body = document.body || {};
@@ -979,28 +1530,66 @@
 
     window.scrollTo(0, y);
 
-    // Wait 250ms for repainting, lazy-loaded images, and layout settling
-    await new Promise((r) => setTimeout(r, 250));
+    // Wait for repainting, lazy-loaded images, and PDF canvases
+    await waitForVisibleContentReady(
+      document.body,
+      { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight },
+      220,
+      2500
+    );
 
     return { ready: true };
   }
 
-  function hideStickyAndFixed(excludeEl = null) {
+  function hideSingleStickyElement(el) {
+    if (!el || hiddenStickySet.has(el)) return;
+    hiddenStickySet.add(el);
+    hiddenStickyElements.push({
+      el,
+      origVisibility: el.style.visibility
+    });
+    el.style.visibility = 'hidden';
+  }
+
+  function hideStickyAndFixed(excludeEl = null, secondaryExcludeEl = null) {
     const candidates = document.querySelectorAll(
-      'header, nav, aside, footer, div, section, [class*="header"], [class*="nav"], [class*="sticky"], [class*="fixed"]'
+      'header, nav, aside, footer, div, section, thead, [class*="header"], [class*="nav"], [class*="sticky"], [class*="fixed"], [class*="toolbar"]'
     );
     for (const el of candidates) {
       if (el.id && el.id.startsWith('__webshot_')) continue;
       if (excludeEl && (el === excludeEl || el.contains(excludeEl) || excludeEl.contains(el))) {
         continue;
       }
+      if (
+        secondaryExcludeEl &&
+        (el === secondaryExcludeEl || el.contains(secondaryExcludeEl) || secondaryExcludeEl.contains(el))
+      ) {
+        continue;
+      }
       const pos = window.getComputedStyle(el).position;
       if (pos === 'fixed' || pos === 'sticky') {
-        hiddenStickyElements.push({
-          el,
-          origVisibility: el.style.visibility
-        });
-        el.style.visibility = 'hidden';
+        hideSingleStickyElement(el);
+      }
+    }
+  }
+
+  const SKIP_STICKY_TAGS = new Set([
+    'SPAN', 'BR', 'PATH', 'CIRCLE', 'RECT', 'LINE', 'POLYGON', 'G', 'DEFS', 'USE',
+    'B', 'I', 'EM', 'STRONG', 'SMALL', 'SUB', 'SUP', 'CANVAS', 'IMG', 'INPUT', 'OPTION'
+  ]);
+
+  function hideInternalStickyElements(containerEl) {
+    if (!containerEl || typeof containerEl.querySelectorAll !== 'function') return;
+    const descendants = containerEl.querySelectorAll('*');
+    for (const el of descendants) {
+      if (el === containerEl || el === activeSelectedElement) continue;
+      if (SKIP_STICKY_TAGS.has(el.tagName)) continue;
+      if (el.id && el.id.startsWith('__webshot_')) continue;
+      // Do not hide ancestors of the selected element
+      if (activeSelectedElement && el.contains(activeSelectedElement)) continue;
+      const pos = window.getComputedStyle(el).position;
+      if (pos === 'fixed' || pos === 'sticky') {
+        hideSingleStickyElement(el);
       }
     }
   }
@@ -1014,6 +1603,7 @@
       }
     }
     hiddenStickyElements = [];
+    hiddenStickySet = new Set();
   }
 
   function cleanupFullPage() {

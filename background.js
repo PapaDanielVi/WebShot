@@ -315,65 +315,22 @@ function getSanitizedTag(tag) {
   return cleaned || 'element';
 }
 
-function buildElementPageSteps(metrics) {
-  const { elemDocX, elemDocY, elemWidth, elemHeight, viewportWidth, viewportHeight } = metrics;
+function computeSafeCanvasScale(logicalWidth, logicalHeight, dpr) {
+  const MAX_DIM = 32768;
+  const MAX_AREA = 200000000;
+  let scale = dpr || 1;
 
-  const xSteps = [];
-  if (elemWidth <= viewportWidth) {
-    const xOffset = elemDocX + elemWidth <= viewportWidth ? 0 : Math.max(0, Math.floor(elemDocX));
-    xSteps.push(xOffset);
-  } else {
-    let curX = Math.max(0, Math.floor(elemDocX));
-    const endX = elemDocX + elemWidth;
-    while (curX < endX && xSteps.length < 10) {
-      xSteps.push(curX);
-      if (curX + viewportWidth >= endX) break;
-      curX += viewportWidth;
-    }
+  if (logicalWidth * scale > MAX_DIM) {
+    scale = Math.min(scale, MAX_DIM / logicalWidth);
+  }
+  if (logicalHeight * scale > MAX_DIM) {
+    scale = Math.min(scale, MAX_DIM / logicalHeight);
+  }
+  if (logicalWidth * logicalHeight * scale * scale > MAX_AREA) {
+    scale = Math.min(scale, Math.sqrt(MAX_AREA / (logicalWidth * logicalHeight)));
   }
 
-  const ySteps = [];
-  if (elemHeight <= viewportHeight) {
-    const centeredY = Math.max(0, Math.round(elemDocY - (viewportHeight - elemHeight) / 2));
-    ySteps.push(centeredY);
-  } else {
-    let curY = Math.max(0, Math.floor(elemDocY));
-    const endY = elemDocY + elemHeight;
-    while (curY < endY && ySteps.length < 40) {
-      ySteps.push(curY);
-      if (curY + viewportHeight >= endY) break;
-      curY += viewportHeight;
-    }
-  }
-
-  const pageSteps = [];
-  for (const x of xSteps) {
-    for (const y of ySteps) {
-      pageSteps.push({ x, y });
-      if (pageSteps.length >= 40) break;
-    }
-    if (pageSteps.length >= 40) break;
-  }
-  return pageSteps;
-}
-
-function buildElementScrollSteps(contentSize, viewportSize, maxSteps) {
-  const maxScroll = Math.max(0, Math.floor(contentSize - viewportSize));
-  if (maxScroll <= 0 || viewportSize <= 0) {
-    return [0];
-  }
-
-  const stride = Math.max(1, Math.floor(viewportSize));
-  const steps = [];
-  let cur = 0;
-  while (cur < maxScroll && steps.length < maxSteps) {
-    steps.push(cur);
-    cur += stride;
-  }
-  if (steps.length < maxSteps) {
-    steps.push(maxScroll);
-  }
-  return steps;
+  return Math.max(0.1, scale);
 }
 
 async function handleCaptureSelectedElement(tab, payload) {
@@ -385,7 +342,7 @@ async function handleCaptureSelectedElement(tab, payload) {
     const tag = getSanitizedTag(payload.tag);
     const filename = `element-${tag}-${getSanitizedDomain(activeTab.url)}-${Date.now()}.png`;
 
-    // Fast path: element is fixed or already fully inside the current viewport
+    // Fast path: element is fixed or already fully inside its visible clip rect
     if (payload.mode === 'viewport' && payload.rect) {
       const rawDataUrl = await captureVisibleTabThrottled(activeTab.windowId, { format: 'png' });
       const croppedDataUrl = await cropImage(rawDataUrl, payload.rect);
@@ -401,65 +358,30 @@ async function handleCaptureSelectedElement(tab, payload) {
       return { success: true };
     }
 
-    // Scroll/stitch path for off-screen, multi-screen, or internally scrollable elements
+    // Scroll/stitch path for self-scrollable, ancestor-scrolled, or window-scrolled elements
     needsCleanup = true;
     const metrics = await chrome.tabs.sendMessage(tabId, { action: 'prepare_element_capture' });
     if (!metrics) {
       throw new Error('Failed to measure selected element.');
     }
 
-    const elemWidth = metrics.elemWidth;
-    const elemHeight = metrics.elemHeight;
-    const dpr = metrics.dpr;
-    const isSelfScroll = Boolean(metrics.scrollable);
+    const strategy = metrics.strategy || payload.strategy || 'window';
+    const dpr = metrics.dpr || 1;
+    let totalWidth = Math.max(1, metrics.totalWidth || 1);
+    let totalHeight = Math.max(1, metrics.totalHeight || 1);
 
-    const pageSteps = buildElementPageSteps(metrics);
-    let steps = [];
-    let finalWidth = elemWidth;
-    let finalHeight = elemHeight;
+    const estCols = Math.max(1, Math.ceil(totalWidth / Math.max(1, (metrics.clipWidth || totalWidth) - 4)));
+    const estRows = Math.max(1, Math.ceil(totalHeight / Math.max(1, (metrics.clipHeight || totalHeight) - 4)));
+    const MAX_SLICES = 45;
+    let estimatedTotal = Math.min(MAX_SLICES, estCols * estRows);
+    const isMultiSlice = estimatedTotal > 1;
 
-    if (isSelfScroll) {
-      finalWidth = metrics.scrollWidth;
-      finalHeight = metrics.scrollHeight;
-
-      const xSteps = buildElementScrollSteps(metrics.scrollWidth, metrics.clientWidth, 10);
-      const ySteps = buildElementScrollSteps(metrics.scrollHeight, metrics.clientHeight, 40);
-      const selfSteps = [];
-      for (const scrollLeft of xSteps) {
-        for (const scrollTop of ySteps) {
-          selfSteps.push({ scrollLeft, scrollTop });
-          if (selfSteps.length >= 40) break;
-        }
-        if (selfSteps.length >= 40) break;
-      }
-
-      for (const page of pageSteps) {
-        for (const self of selfSteps) {
-          steps.push({
-            pageX: page.x,
-            pageY: page.y,
-            scrollLeft: self.scrollLeft,
-            scrollTop: self.scrollTop
-          });
-          if (steps.length >= 40) break;
-        }
-        if (steps.length >= 40) break;
-      }
-    } else {
-      steps = pageSteps.map((page) => ({ pageX: page.x, pageY: page.y }));
-    }
-
-    if (steps.length === 0) {
-      throw new Error('Selected element has no capturable area.');
-    }
-
-    const isMultiSlice = steps.length > 1;
     if (isMultiSlice) {
       activeCaptures.set(tabId, {
         cancelled: false,
         title: 'Capturing Element',
         current: 0,
-        total: steps.length,
+        total: estimatedTotal,
         percent: 0
       });
       try {
@@ -469,79 +391,266 @@ async function handleCaptureSelectedElement(tab, payload) {
     }
 
     const slices = [];
-    for (let i = 0; i < steps.length; i++) {
-      if (isMultiSlice && activeCaptures.get(tabId)?.cancelled) {
-        await chrome.tabs.sendMessage(tabId, { action: 'cleanup_element_capture' });
-        needsCleanup = false;
-        activeCaptures.delete(tabId);
-        try {
-          await chrome.action.setBadgeText({ text: '', tabId });
-        } catch (_) {}
-        return { success: false, error: 'Capture cancelled.' };
-      }
+    let sliceIndex = 0;
 
-      if (isMultiSlice) {
-        const percent = Math.round(((i + 1) / steps.length) * 100);
-        activeCaptures.set(tabId, {
-          cancelled: activeCaptures.get(tabId)?.cancelled || false,
-          title: 'Capturing Element',
-          current: i + 1,
-          total: steps.length,
-          percent
-        });
-        try {
-          await chrome.action.setBadgeText({ text: `${percent}%`, tabId });
-        } catch (_) {}
-        chrome.runtime.sendMessage({
-          action: 'capture_progress',
-          title: 'Capturing Element',
-          current: i + 1,
-          total: steps.length,
-          percent
-        }).catch(() => {});
-      }
+    const isCancelled = () => isMultiSlice && Boolean(activeCaptures.get(tabId)?.cancelled);
 
-      const step = steps[i];
-      const stepInfo = isSelfScroll
-        ? await chrome.tabs.sendMessage(tabId, {
-            action: 'scroll_element_self_step',
-            scrollLeft: step.scrollLeft,
-            scrollTop: step.scrollTop,
-            pageX: step.pageX,
-            pageY: step.pageY,
-            index: i
-          })
-        : await chrome.tabs.sendMessage(tabId, {
+    const abortIfCancelled = async () => {
+      if (!isCancelled()) return false;
+      await chrome.tabs.sendMessage(tabId, { action: 'cleanup_element_capture' });
+      needsCleanup = false;
+      activeCaptures.delete(tabId);
+      try {
+        await chrome.action.setBadgeText({ text: '', tabId });
+      } catch (_) {}
+      return true;
+    };
+
+    const reportProgress = async (current, coveredRatio) => {
+      if (!isMultiSlice) return;
+      const total = Math.max(estimatedTotal, current);
+      const percent = Math.min(99, Math.max(1, Math.round(coveredRatio * 100)));
+      activeCaptures.set(tabId, {
+        cancelled: activeCaptures.get(tabId)?.cancelled || false,
+        title: 'Capturing Element',
+        current,
+        total,
+        percent
+      });
+      try {
+        await chrome.action.setBadgeText({ text: `${percent}%`, tabId });
+      } catch (_) {}
+      chrome.runtime.sendMessage({
+        action: 'capture_progress',
+        title: 'Capturing Element',
+        current,
+        total,
+        percent
+      }).catch(() => {});
+    };
+
+    if (strategy === 'self') {
+      let colIndex = 0;
+      let curScrollLeft = 0;
+      let curPageX = metrics.baseWindowX || 0;
+      let prevColScrollLeft = -Infinity;
+      let prevColWindowX = -Infinity;
+      let coveredRight = 0;
+
+      while (colIndex < 10 && sliceIndex < MAX_SLICES) {
+        let curScrollTop = 0;
+        let curPageY = metrics.baseWindowY || 0;
+        let prevScrollTop = -Infinity;
+        let prevWindowY = -Infinity;
+        let coveredBottom = 0;
+        let lastStepInfo = null;
+
+        while (sliceIndex < MAX_SLICES) {
+          if (await abortIfCancelled()) {
+            return { success: false, error: 'Capture cancelled.' };
+          }
+
+          const stepInfo = await chrome.tabs.sendMessage(tabId, {
             action: 'scroll_element_step',
-            x: step.pageX,
-            y: step.pageY,
-            index: i
+            strategy: 'self',
+            scrollLeft: curScrollLeft,
+            scrollTop: curScrollTop,
+            pageX: curPageX,
+            pageY: curPageY,
+            index: sliceIndex
           });
 
-      if (!stepInfo) {
-        throw new Error('Selected element is no longer available.');
+          if (!stepInfo) {
+            throw new Error('Selected element is no longer available.');
+          }
+          if (await abortIfCancelled()) {
+            return { success: false, error: 'Capture cancelled.' };
+          }
+
+          const sliceDataUrl = await captureVisibleTabThrottled(
+            activeTab.windowId,
+            { format: 'png' },
+            isCancelled
+          );
+
+          slices.push({
+            dataUrl: sliceDataUrl,
+            colIndex,
+            ...stepInfo
+          });
+          sliceIndex++;
+          lastStepInfo = stepInfo;
+
+          totalWidth = Math.max(totalWidth, stepInfo.scrollWidth || 0);
+          totalHeight = Math.max(totalHeight, stepInfo.scrollHeight || 0);
+
+          const boxTop = stepInfo.rectTop + (stepInfo.clientTop || 0);
+          const visTop = Math.max(stepInfo.clipTop, boxTop);
+          const visBottom = Math.min(stepInfo.clipBottom, boxTop + stepInfo.clientHeight);
+          const visH = Math.max(1, visBottom - visTop);
+          const actualBottom = (stepInfo.scrollTop || 0) + (visBottom - boxTop);
+          coveredBottom = Math.max(coveredBottom, actualBottom);
+
+          await reportProgress(sliceIndex, coveredBottom / Math.max(1, totalHeight));
+
+          if (coveredBottom >= totalHeight - 1) {
+            break;
+          }
+
+          const maxScrollTop = Math.max(0, Math.ceil(totalHeight - stepInfo.clientHeight));
+          if (stepInfo.scrollTop < maxScrollTop - 1) {
+            let nextScrollTop = Math.min(maxScrollTop, Math.floor(coveredBottom - 4));
+            if (nextScrollTop <= stepInfo.scrollTop) {
+              nextScrollTop = Math.min(maxScrollTop, stepInfo.scrollTop + Math.max(1, Math.floor(visH - 4)));
+            }
+            if (prevScrollTop !== -Infinity && Math.abs(stepInfo.scrollTop - prevScrollTop) < 1) {
+              break;
+            }
+            prevScrollTop = stepInfo.scrollTop;
+            curScrollTop = nextScrollTop;
+          } else {
+            const containerBottomInViewport = boxTop + stepInfo.clientHeight;
+            if (containerBottomInViewport > stepInfo.clipBottom + 1) {
+              if (prevWindowY !== -Infinity && Math.abs((stepInfo.windowY || 0) - prevWindowY) < 1) {
+                break;
+              }
+              prevWindowY = stepInfo.windowY || 0;
+              curPageY = Math.round(prevWindowY + Math.max(1, Math.floor(visH - 4)));
+            } else {
+              break;
+            }
+          }
+        }
+
+        if (!lastStepInfo) break;
+        const boxLeft = lastStepInfo.rectLeft + (lastStepInfo.clientLeft || 0);
+        const visLeft = Math.max(lastStepInfo.clipLeft, boxLeft);
+        const visRight = Math.min(lastStepInfo.clipRight, boxLeft + lastStepInfo.clientWidth);
+        const visW = Math.max(1, visRight - visLeft);
+        const actualRight = (lastStepInfo.scrollLeft || 0) + (visRight - boxLeft);
+        coveredRight = Math.max(coveredRight, actualRight);
+
+        if (coveredRight >= totalWidth - 1) {
+          break;
+        }
+
+        const maxScrollLeft = Math.max(0, Math.ceil(totalWidth - lastStepInfo.clientWidth));
+        if (lastStepInfo.scrollLeft < maxScrollLeft - 1) {
+          if (prevColScrollLeft !== -Infinity && Math.abs(lastStepInfo.scrollLeft - prevColScrollLeft) < 1) {
+            break;
+          }
+          prevColScrollLeft = lastStepInfo.scrollLeft;
+          let nextScrollLeft = Math.min(maxScrollLeft, Math.floor(coveredRight - 4));
+          if (nextScrollLeft <= lastStepInfo.scrollLeft) {
+            nextScrollLeft = Math.min(maxScrollLeft, lastStepInfo.scrollLeft + Math.max(1, Math.floor(visW - 4)));
+          }
+          curScrollLeft = nextScrollLeft;
+        } else {
+          const containerRightInViewport = boxLeft + lastStepInfo.clientWidth;
+          if (containerRightInViewport > lastStepInfo.clipRight + 1) {
+            if (prevColWindowX !== -Infinity && Math.abs((lastStepInfo.windowX || 0) - prevColWindowX) < 1) {
+              break;
+            }
+            prevColWindowX = lastStepInfo.windowX || 0;
+            curPageX = Math.round(prevColWindowX + Math.max(1, Math.floor(visW - 4)));
+          } else {
+            break;
+          }
+        }
+
+        colIndex++;
       }
+    } else {
+      // 'ancestor' or 'window' scroll capture
+      const startX = strategy === 'ancestor' ? (metrics.startScrollLeft || 0) : (metrics.startPageX || 0);
+      const startY = strategy === 'ancestor' ? (metrics.startScrollTop || 0) : (metrics.startPageY || 0);
 
-      if (isMultiSlice && activeCaptures.get(tabId)?.cancelled) {
-        await chrome.tabs.sendMessage(tabId, { action: 'cleanup_element_capture' });
-        needsCleanup = false;
-        activeCaptures.delete(tabId);
-        try {
-          await chrome.action.setBadgeText({ text: '', tabId });
-        } catch (_) {}
-        return { success: false, error: 'Capture cancelled.' };
+      let colIndex = 0;
+      let curX = startX;
+      let prevColScrollLeft = -Infinity;
+      let coveredRight = 0;
+
+      while (colIndex < 10 && sliceIndex < MAX_SLICES) {
+        let curY = startY;
+        let prevScrollTop = -Infinity;
+        let coveredBottom = 0;
+        let lastStepInfo = null;
+
+        while (sliceIndex < MAX_SLICES) {
+          if (await abortIfCancelled()) {
+            return { success: false, error: 'Capture cancelled.' };
+          }
+
+          const stepInfo = await chrome.tabs.sendMessage(tabId, {
+            action: 'scroll_element_step',
+            strategy,
+            scrollLeft: curX,
+            scrollTop: curY,
+            pageX: curX,
+            pageY: curY,
+            index: sliceIndex
+          });
+
+          if (!stepInfo) {
+            throw new Error('Selected element is no longer available.');
+          }
+          if (await abortIfCancelled()) {
+            return { success: false, error: 'Capture cancelled.' };
+          }
+
+          const sliceDataUrl = await captureVisibleTabThrottled(
+            activeTab.windowId,
+            { format: 'png' },
+            isCancelled
+          );
+
+          slices.push({
+            dataUrl: sliceDataUrl,
+            colIndex,
+            ...stepInfo
+          });
+          sliceIndex++;
+          lastStepInfo = stepInfo;
+
+          totalWidth = Math.max(totalWidth, stepInfo.rectWidth || 0);
+          totalHeight = Math.max(totalHeight, stepInfo.rectHeight || 0);
+
+          const visTop = Math.max(stepInfo.clipTop, stepInfo.rectTop);
+          const visBottom = Math.min(stepInfo.clipBottom, stepInfo.rectTop + stepInfo.rectHeight);
+          const visH = Math.max(1, visBottom - visTop);
+          const actualElemBottom = visBottom - stepInfo.rectTop;
+          coveredBottom = Math.max(coveredBottom, actualElemBottom);
+
+          await reportProgress(sliceIndex, coveredBottom / Math.max(1, totalHeight));
+
+          if (coveredBottom >= totalHeight - 1) {
+            break;
+          }
+
+          if (prevScrollTop !== -Infinity && Math.abs((stepInfo.scrollTop || 0) - prevScrollTop) < 1) {
+            break;
+          }
+          prevScrollTop = stepInfo.scrollTop || 0;
+          curY = Math.round(prevScrollTop + Math.max(1, Math.floor(visH - 4)));
+        }
+
+        if (!lastStepInfo) break;
+        const visLeft = Math.max(lastStepInfo.clipLeft, lastStepInfo.rectLeft);
+        const visRight = Math.min(lastStepInfo.clipRight, lastStepInfo.rectLeft + lastStepInfo.rectWidth);
+        const visW = Math.max(1, visRight - visLeft);
+        const actualElemRight = visRight - lastStepInfo.rectLeft;
+        coveredRight = Math.max(coveredRight, actualElemRight);
+
+        if (coveredRight >= totalWidth - 1) {
+          break;
+        }
+        if (prevColScrollLeft !== -Infinity && Math.abs((lastStepInfo.scrollLeft || 0) - prevColScrollLeft) < 1) {
+          break;
+        }
+        prevColScrollLeft = lastStepInfo.scrollLeft || 0;
+        curX = Math.round(prevColScrollLeft + Math.max(1, Math.floor(visW - 4)));
+        colIndex++;
       }
-
-      const sliceDataUrl = await captureVisibleTabThrottled(
-        activeTab.windowId,
-        { format: 'png' },
-        () => isMultiSlice && activeCaptures.get(tabId)?.cancelled
-      );
-
-      slices.push({
-        dataUrl: sliceDataUrl,
-        ...stepInfo
-      });
     }
 
     await chrome.tabs.sendMessage(tabId, { action: 'cleanup_element_capture' });
@@ -553,9 +662,11 @@ async function handleCaptureSelectedElement(tab, payload) {
       } catch (_) {}
     }
 
-    const finalDataUrl = isSelfScroll
-      ? await stitchScrollableElementSlices(slices, finalWidth, finalHeight, dpr)
-      : await stitchElementSlices(slices, elemWidth, elemHeight, dpr);
+    if (slices.length === 0) {
+      throw new Error('Selected element has no capturable area.');
+    }
+
+    const finalDataUrl = await stitchCapturedElementSlices(slices, strategy, totalWidth, totalHeight, dpr);
 
     await processAndPresentScreenshot({
       dataUrl: finalDataUrl,
@@ -762,9 +873,9 @@ async function stitchSlices(slices, totalHeight, viewportWidth, dpr) {
     return slices[0].dataUrl;
   }
 
-  const targetWidth = Math.round(viewportWidth * dpr);
-  // Cap height to 32768 to prevent exceeding browser canvas limits
-  const targetHeight = Math.min(Math.round(totalHeight * dpr), 32768);
+  const outputScale = computeSafeCanvasScale(viewportWidth, totalHeight, dpr);
+  const targetWidth = Math.max(1, Math.round(viewportWidth * outputScale));
+  const targetHeight = Math.max(1, Math.round(totalHeight * outputScale));
 
   const canvas = new OffscreenCanvas(targetWidth, targetHeight);
   const ctx = canvas.getContext('2d');
@@ -773,9 +884,11 @@ async function stitchSlices(slices, totalHeight, viewportWidth, dpr) {
     const res = await fetch(slice.dataUrl);
     const blob = await res.blob();
     const bmp = await createImageBitmap(blob);
-    const dy = Math.round(slice.y * dpr);
+    const dy = Math.round(slice.y * outputScale);
+    const dw = Math.round((bmp.width / dpr) * outputScale);
+    const dh = Math.round((bmp.height / dpr) * outputScale);
 
-    ctx.drawImage(bmp, 0, dy);
+    ctx.drawImage(bmp, 0, 0, bmp.width, bmp.height, 0, dy, dw, dh);
     bmp.close();
   }
 
@@ -783,87 +896,99 @@ async function stitchSlices(slices, totalHeight, viewportWidth, dpr) {
   return await blobToDataUrl(stitchedBlob);
 }
 
-async function stitchElementSlices(slices, elemWidth, elemHeight, dpr) {
-  const targetWidth = Math.min(Math.max(1, Math.round(elemWidth * dpr)), 32768);
-  const targetHeight = Math.min(Math.max(1, Math.round(elemHeight * dpr)), 32768);
+async function stitchCapturedElementSlices(slices, strategy, logicalWidth, logicalHeight, dpr) {
+  const outputScale = computeSafeCanvasScale(logicalWidth, logicalHeight, dpr);
+  const targetWidth = Math.max(1, Math.round(logicalWidth * outputScale));
+  const targetHeight = Math.max(1, Math.round(logicalHeight * outputScale));
 
   const canvas = new OffscreenCanvas(targetWidth, targetHeight);
   const ctx = canvas.getContext('2d');
+
+  const coveredBottomByCol = new Map();
+  let coveredRight = 0;
+  let lastColIndex = -1;
+  let colTrimLeftTarget = 0;
 
   for (const slice of slices) {
     const res = await fetch(slice.dataUrl);
     const blob = await res.blob();
     const bmp = await createImageBitmap(blob);
 
-    const visLeft = Math.max(0, slice.rectLeft);
-    const visTop = Math.max(0, slice.rectTop);
-    const visRight = Math.min(slice.viewportWidth, slice.rectLeft + slice.rectWidth);
-    const visBottom = Math.min(slice.viewportHeight, slice.rectTop + slice.rectHeight);
-
-    if (visRight > visLeft && visBottom > visTop) {
-      const sx = Math.max(0, Math.round(visLeft * dpr));
-      const sy = Math.max(0, Math.round(visTop * dpr));
-      const dx = Math.max(0, Math.round((visLeft - slice.rectLeft) * dpr));
-      const dy = Math.max(0, Math.round((visTop - slice.rectTop) * dpr));
-
-      const rawSw = Math.round((visRight - visLeft) * dpr);
-      const rawSh = Math.round((visBottom - visTop) * dpr);
-
-      const sw = Math.min(rawSw, bmp.width - sx, targetWidth - dx);
-      const sh = Math.min(rawSh, bmp.height - sy, targetHeight - dy);
-
-      if (sw > 0 && sh > 0) {
-        ctx.drawImage(bmp, sx, sy, sw, sh, dx, dy, sw, sh);
-      }
+    const colIdx = typeof slice.colIndex === 'number' ? slice.colIndex : 0;
+    if (colIdx !== lastColIndex) {
+      colTrimLeftTarget = colIdx === 0 ? 0 : coveredRight;
+      lastColIndex = colIdx;
     }
 
-    bmp.close();
-  }
+    let boxLeft;
+    let boxTop;
+    let boxRight;
+    let boxBottom;
+    let contentOriginX;
+    let contentOriginY;
 
-  const stitchedBlob = await canvas.convertToBlob({ type: 'image/png' });
-  return await blobToDataUrl(stitchedBlob);
-}
+    if (strategy === 'self') {
+      boxLeft = slice.rectLeft + (slice.clientLeft || 0);
+      boxTop = slice.rectTop + (slice.clientTop || 0);
+      boxRight = boxLeft + slice.clientWidth;
+      boxBottom = boxTop + slice.clientHeight;
+      contentOriginX = slice.scrollLeft || 0;
+      contentOriginY = slice.scrollTop || 0;
+    } else {
+      boxLeft = slice.rectLeft;
+      boxTop = slice.rectTop;
+      boxRight = slice.rectLeft + slice.rectWidth;
+      boxBottom = slice.rectTop + slice.rectHeight;
+      contentOriginX = 0;
+      contentOriginY = 0;
+    }
 
-async function stitchScrollableElementSlices(slices, scrollWidth, scrollHeight, dpr) {
-  const targetWidth = Math.min(Math.max(1, Math.round(scrollWidth * dpr)), 32768);
-  const targetHeight = Math.min(Math.max(1, Math.round(scrollHeight * dpr)), 32768);
+    const clipLeft = typeof slice.clipLeft === 'number' ? slice.clipLeft : 0;
+    const clipTop = typeof slice.clipTop === 'number' ? slice.clipTop : 0;
+    const clipRight = typeof slice.clipRight === 'number' ? slice.clipRight : slice.viewportWidth;
+    const clipBottom = typeof slice.clipBottom === 'number' ? slice.clipBottom : slice.viewportHeight;
 
-  const canvas = new OffscreenCanvas(targetWidth, targetHeight);
-  const ctx = canvas.getContext('2d');
-
-  for (const slice of slices) {
-    const res = await fetch(slice.dataUrl);
-    const blob = await res.blob();
-    const bmp = await createImageBitmap(blob);
-
-    const clientLeft = slice.clientLeft || 0;
-    const clientTop = slice.clientTop || 0;
-    const boxLeft = slice.rectLeft + clientLeft;
-    const boxTop = slice.rectTop + clientTop;
-
-    const visLeft = Math.max(0, boxLeft);
-    const visTop = Math.max(0, boxTop);
-    const visRight = Math.min(slice.viewportWidth, boxLeft + slice.clientWidth);
-    const visBottom = Math.min(slice.viewportHeight, boxTop + slice.clientHeight);
+    const visLeft = Math.max(clipLeft, boxLeft);
+    const visTop = Math.max(clipTop, boxTop);
+    const visRight = Math.min(clipRight, boxRight);
+    const visBottom = Math.min(clipBottom, boxBottom);
 
     if (visRight > visLeft && visBottom > visTop) {
-      const contentX = (slice.scrollLeft || 0) + (visLeft - boxLeft);
-      const contentY = (slice.scrollTop || 0) + (visTop - boxTop);
+      const contentLeft = contentOriginX + (visLeft - boxLeft);
+      const contentTop = contentOriginY + (visTop - boxTop);
+      const contentRight = contentOriginX + (visRight - boxLeft);
+      const contentBottom = contentOriginY + (visBottom - boxTop);
 
-      const sx = Math.max(0, Math.round(visLeft * dpr));
-      const sy = Math.max(0, Math.round(visTop * dpr));
-      const dx = Math.max(0, Math.round(contentX * dpr));
-      const dy = Math.max(0, Math.round(contentY * dpr));
+      const prevCoveredBottom = coveredBottomByCol.get(colIdx) || 0;
+      const drawStartY = Math.max(contentTop, prevCoveredBottom);
+      const drawStartX = Math.max(contentLeft, colTrimLeftTarget);
 
-      const rawSw = Math.round((visRight - visLeft) * dpr);
-      const rawSh = Math.round((visBottom - visTop) * dpr);
+      if (contentRight > drawStartX && contentBottom > drawStartY) {
+        const trimLeft = drawStartX - contentLeft;
+        const trimTop = drawStartY - contentTop;
 
-      const sw = Math.min(rawSw, bmp.width - sx, targetWidth - dx);
-      const sh = Math.min(rawSh, bmp.height - sy, targetHeight - dy);
+        const srcCssX = visLeft + trimLeft;
+        const srcCssY = visTop + trimTop;
+        const srcCssW = contentRight - drawStartX;
+        const srcCssH = contentBottom - drawStartY;
 
-      if (sw > 0 && sh > 0) {
-        ctx.drawImage(bmp, sx, sy, sw, sh, dx, dy, sw, sh);
+        const sx = Math.max(0, Math.round(srcCssX * dpr));
+        const sy = Math.max(0, Math.round(srcCssY * dpr));
+        const sw = Math.min(bmp.width - sx, Math.round(srcCssW * dpr));
+        const sh = Math.min(bmp.height - sy, Math.round(srcCssH * dpr));
+
+        const dx = Math.max(0, Math.round(drawStartX * outputScale));
+        const dy = Math.max(0, Math.round(drawStartY * outputScale));
+        const dw = Math.min(targetWidth - dx, Math.round(srcCssW * outputScale));
+        const dh = Math.min(targetHeight - dy, Math.round(srcCssH * outputScale));
+
+        if (sw > 0 && sh > 0 && dw > 0 && dh > 0) {
+          ctx.drawImage(bmp, sx, sy, sw, sh, dx, dy, dw, dh);
+        }
       }
+
+      coveredBottomByCol.set(colIdx, Math.max(prevCoveredBottom, contentBottom));
+      coveredRight = Math.max(coveredRight, contentRight);
     }
 
     bmp.close();

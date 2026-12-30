@@ -75,10 +75,11 @@ Capturing an entire webpage requires handling several browser rendering behavior
 
 ### Selected Element Capture
 
-1. Attaches a pointer-transparent Shadow DOM inspector overlay so `elementFromPoint` (including open Shadow DOMs) resolves the exact component under the cursor.
+1. Attaches a pointer-transparent Shadow DOM inspector overlay so `elementFromPoint` (including open Shadow DOMs) resolves the exact component under the cursor, automatically promoting transparent `react-pdf` / PDF.js text and annotation overlays to their enclosing PDF page.
 2. Intercepts mouse clicks in the capture phase so clicking buttons or links selects them without triggering page navigation.
 3. Supports keyboard refinement (`ArrowUp` for parent element, `ArrowDown` for child element, `Enter` to capture).
-4. Removes the overlay before capturing. Elements inside the viewport are cropped directly; off-screen or tall components are automatically scrolled, stitched onto an `OffscreenCanvas`, and cropped to exact element bounds while suppressing unrelated sticky overlays.
+4. Removes the overlay before capturing. Elements inside the viewport are cropped directly. Long components are scrolled automatically across self-scrollable containers, dominant inner scroll panes (such as `react-pdf` and `@react-pdf-viewer` wrappers), scrollable ancestor containers, or the page window.
+5. Waits at each scroll step for lazy images, spinners, and asynchronous `react-pdf` canvases to finish painting, clips each slice strictly to visible container bounds, trims slice overlaps to avoid seams, hides scrollbars and sticky headers cleanly, and scales automatically within browser canvas limits.
 5. Elements with internal overflow scrolling (`overflow: auto` or `scroll`) are detected on selection. The extension steps the element's own `scrollLeft` and `scrollTop` through its full scrollable content, captures each view, and stitches the slices into a single image at the element's original scroll position.
 
 ## Manual Installation
@@ -193,7 +194,7 @@ make lint
 # Run icon generation and validation checks for local testing
 make dev
 
-# Build a clean distribution zip archive in dist/website_screen_shot-v1.3.0.zip
+# Build a clean distribution zip archive in dist/website_screen_shot-v1.3.1.zip
 make build
 
 # Remove build artifacts and temporary files
@@ -210,7 +211,7 @@ To publish the extension on the Chrome Web Store:
    ```bash
    make build
    ```
-   The archive will be created at `dist/website_screen_shot-v1.3.0.zip`.
+   The archive will be created at `dist/website_screen_shot-v1.3.1.zip`.
 
 2. Log in to the [Chrome Web Store Developer Console](https://chrome.google.com/webstore/devconsole).
 
